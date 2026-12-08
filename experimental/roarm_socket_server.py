@@ -23,6 +23,7 @@ The server owns:
 import argparse
 import asyncio
 import collections
+import dataclasses
 import json
 import math
 import ssl
@@ -31,6 +32,7 @@ import time
 from datetime import datetime, timezone
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 import serial
 import websockets
@@ -90,9 +92,13 @@ MIN_RADIAL_MM = 40.0
 
 INPUT_MOVE_EPS_M = 1e-4
 TARGET_EPS_MM = 0.5
-RECLUTCH_HOLDOFF_S = 0.30
+RECLUTCH_HOLDOFF_S = 0.05
 MOVE_FEEDBACK_TIMEOUT_S = 2.0
-EMA_ALPHA = 1.0
+EMA_ALPHA = 0.5               # 1.0 = no smoothing; lower = smoother but laggier (--ema-alpha)
+MAX_STEP_MM = 80.0            # max target travel per teleop message (--max-step-mm); 0 disables
+DASHBOARD_MIN_INTERVAL_S = 0.2
+REACH_MARGIN = 0.985          # stay slightly inside the fully-extended limit
+PROJECT_BISECT_ITERATIONS = 14
 
 HOME_JOINT_SPEED = 600
 HOME_FEEDBACK_TIMEOUT_S = 8.0
@@ -155,10 +161,12 @@ class RoverDriveState:
 
 
 class TeleopState:
-    def __init__(self, arm_name: str) -> None:
+    def __init__(self, arm_name: str, profile: "ArmProfile") -> None:
         self.arm_name = arm_name
-        self.target = EeTarget(HOME_X_MM, HOME_Y_MM, HOME_Z_MM, HOME_T_RAD)
-        self.control_anchor_target = EeTarget(HOME_X_MM, HOME_Y_MM, HOME_Z_MM, HOME_T_RAD)
+        self.profile = profile
+        hx, hy, hz = profile.home
+        self.target = EeTarget(hx, hy, hz, profile.home_t)
+        self.control_anchor_target = EeTarget(hx, hy, hz, profile.home_t)
         self.control_active = False
         self.gripper_closed = None
         self.move_task = None
@@ -337,6 +345,123 @@ def gripper_command(closed: bool) -> str:
     })
 
 
+# ---------------------------------------------------------------------------
+# Arm model profiles
+# ---------------------------------------------------------------------------
+# Everything that differs between arm models lives here. The teleop logic only
+# talks to a profile, never to the M2 constants above directly.
+#   target.t is always "gripper angle" in the server's EeTarget, for every model.
+
+@dataclass(frozen=True)
+class ArmProfile:
+    name: str
+    dof: int
+    home: tuple[float, float, float]          # EE home (mm); firmware home if None-like
+    home_t: float                             # gripper angle at home (rad)
+    home_from_firmware: bool                  # True: send T:100 and adopt feedback as home
+    min_xyz: tuple[float, float, float]
+    max_xyz: tuple[float, float, float]
+    min_radial: float
+    gripper_open: float
+    gripper_closed: float
+    feedback_gripper_key: str                 # key of the gripper angle in T:1051 feedback
+    move_command: Callable[[EeTarget, "ArmProfile"], str]
+    check_target: Callable[[EeTarget], None]  # raises KinematicsError if unreachable
+    gripper_command: Callable[[bool, EeTarget, "ArmProfile"], str]
+    reach_mm: tuple[float, float] | None = None  # (min, max) distance from the shoulder pivot in the (radial, z) plane
+    wrist_pitch: float = 0.0                  # held constant until orientation control exists
+    wrist_roll: float = 0.0
+    verified: bool = True
+
+
+def m2_move_command(target: EeTarget, profile: ArmProfile) -> str:
+    return joint_command(target)
+
+
+def m2_check_target(target: EeTarget) -> None:
+    solve_ik(target)
+
+
+def m2_gripper_command(closed: bool, target: EeTarget, profile: ArmProfile) -> str:
+    return gripper_command(closed)
+
+
+def m3_move_command(target: EeTarget, profile: ArmProfile) -> str:
+    # M3 solves Cartesian IK in firmware (T:1041 direct XYZ). Wrist pitch and roll
+    # are held at fixed values; the gripper rides along as "g".
+    return json.dumps({
+        "T": 1041,
+        "x": round(target.x, 3),
+        "y": round(target.y, 3),
+        "z": round(target.z, 3),
+        "t": round(profile.wrist_pitch, 6),
+        "r": round(profile.wrist_roll, 6),
+        "g": round(target.t, 6),
+    })
+
+
+def m3_check_target(target: EeTarget) -> None:
+    # No local M3 kinematics yet; the firmware rejects what it cannot reach.
+    return None
+
+
+def m3_gripper_command(closed: bool, target: EeTarget, profile: ArmProfile) -> str:
+    grip = profile.gripper_closed if closed else profile.gripper_open
+    return m3_move_command(EeTarget(target.x, target.y, target.z, grip), profile)
+
+
+ARM_PROFILES: dict[str, ArmProfile] = {
+    "m2": ArmProfile(
+        name="m2", dof=4,
+        home=(HOME_X_MM, HOME_Y_MM, HOME_Z_MM), home_t=HOME_T_RAD,
+        home_from_firmware=False,
+        min_xyz=(MIN_X_MM, MIN_Y_MM, MIN_Z_MM),
+        max_xyz=(MAX_X_MM, MAX_Y_MM, MAX_Z_MM),
+        min_radial=MIN_RADIAL_MM,
+        gripper_open=GRIPPER_OPEN_RAD, gripper_closed=GRIPPER_CLOSED_RAD,
+        feedback_gripper_key="t",
+        move_command=m2_move_command, check_target=m2_check_target,
+        gripper_command=m2_gripper_command,
+        reach_mm=(abs(ARM_L2_LENGTH_MM - ARM_L3_LENGTH_MM) / REACH_MARGIN,
+                  (ARM_L2_LENGTH_MM + ARM_L3_LENGTH_MM) * REACH_MARGIN),
+    ),
+    # UNVERIFIED against M3 hardware. Joint names/limits come from
+    # roarm-imitation-learning/roarm_m3.py; the Cartesian command layout (T:1041
+    # with t/r/g), workspace box and gripper angles are placeholders. Home is taken
+    # from the firmware (T:100 + feedback) because the M3 home xyz is not known here.
+    # Override any field with --arm-config.
+    "m3": ArmProfile(
+        name="m3", dof=6,
+        home=(0.0, 0.0, 0.0), home_t=0.0,
+        home_from_firmware=True,
+        min_xyz=(-700.0, -700.0, -400.0),
+        max_xyz=(700.0, 700.0, 700.0),
+        min_radial=40.0,
+        gripper_open=0.0, gripper_closed=math.pi / 2.0,
+        feedback_gripper_key="g",
+        move_command=m3_move_command, check_target=m3_check_target,
+        gripper_command=m3_gripper_command,
+        verified=False,
+    ),
+}
+
+
+def load_arm_profile(model: str, config_path: str | None) -> ArmProfile:
+    profile = ARM_PROFILES[model]
+    if config_path:
+        overrides = json.loads(Path(config_path).read_text()).get(model, {})
+        allowed = {f.name for f in dataclasses.fields(ArmProfile)} - {
+            "name", "move_command", "check_target", "gripper_command"}
+        unknown = set(overrides) - allowed
+        if unknown:
+            raise ValueError(f"unknown arm-config fields for {model}: {sorted(unknown)}")
+        for key in ("home", "min_xyz", "max_xyz", "reach_mm"):
+            if key in overrides:
+                overrides[key] = tuple(float(v) for v in overrides[key])
+        profile = dataclasses.replace(profile, **overrides)
+    return profile
+
+
 def send_json(ser: serial.Serial, payload: dict) -> None:
     ser.write((json.dumps(payload) + "\n").encode())
 
@@ -363,7 +488,7 @@ def request_feedback(ser: serial.Serial) -> dict | None:
     return None
 
 
-def extract_target_from_feedback(feedback: dict | None) -> EeTarget | None:
+def extract_target_from_feedback(feedback: dict | None, profile: ArmProfile) -> EeTarget | None:
     if not isinstance(feedback, dict):
         return None
     try:
@@ -373,13 +498,13 @@ def extract_target_from_feedback(feedback: dict | None) -> EeTarget | None:
     except (KeyError, TypeError, ValueError):
         return None
     try:
-        t = float(feedback.get("t", HOME_T_RAD))
+        t = float(feedback.get(profile.feedback_gripper_key, profile.home_t))
     except (TypeError, ValueError):
-        t = HOME_T_RAD
+        t = profile.home_t
     return EeTarget(
-        x=clamp(x, MIN_X_MM, MAX_X_MM),
-        y=clamp(y, MIN_Y_MM, MAX_Y_MM),
-        z=clamp(z, MIN_Z_MM, MAX_Z_MM),
+        x=clamp(x, profile.min_xyz[0], profile.max_xyz[0]),
+        y=clamp(y, profile.min_xyz[1], profile.max_xyz[1]),
+        z=clamp(z, profile.min_xyz[2], profile.max_xyz[2]),
         t=t,
     )
 
@@ -408,7 +533,58 @@ def log_ik_rejection(payload: dict, target: EeTarget, error: KinematicsError) ->
     )
 
 
-def apply_mode(anchor: EeTarget, delta: dict, mode: str) -> tuple[EeTarget, bool]:
+def project_to_reachable(requested: EeTarget, last_good: EeTarget, profile: ArmProfile) -> tuple[EeTarget, bool]:
+    """Return the nearest reachable target to `requested`, never raising.
+
+    1. Pull the point back into the arm's reach shell in the (radial, z) plane, keeping its
+       direction, so a hand pushed past the limit slides along the boundary.
+    2. If joint limits still reject it, walk back along the segment toward the last
+       known-good target (bisection), so the arm stops at the edge instead of freezing.
+    """
+    target = EeTarget(requested.x, requested.y, requested.z, requested.t)
+    adjusted = False
+    if profile.reach_mm is not None:
+        lo, hi = profile.reach_mm
+        radial = math.hypot(target.x, target.y)
+        dist = math.hypot(radial, target.z)
+        if dist > 1e-6 and not lo <= dist <= hi:
+            scale = clamp(dist, lo, hi) / dist
+            if radial > 1e-6:
+                bx, by = target.x / radial, target.y / radial
+                new_radial = radial * scale
+                target.x, target.y = bx * new_radial, by * new_radial
+            target.z *= scale
+            adjusted = True
+    try:
+        profile.check_target(target)
+        return target, adjusted
+    except KinematicsError:
+        pass
+    good, bad = last_good, target
+    for _ in range(PROJECT_BISECT_ITERATIONS):
+        mid = EeTarget(
+            (good.x + bad.x) / 2.0, (good.y + bad.y) / 2.0, (good.z + bad.z) / 2.0, target.t)
+        try:
+            profile.check_target(mid)
+            good = mid
+        except KinematicsError:
+            bad = mid
+    return EeTarget(good.x, good.y, good.z, target.t), True
+
+
+def limit_step(target: EeTarget, previous: EeTarget, max_step_mm: float) -> EeTarget:
+    """Cap how far the target may move in one update (tracking glitches, big hand jumps)."""
+    if max_step_mm <= 0:
+        return target
+    dx, dy, dz = target.x - previous.x, target.y - previous.y, target.z - previous.z
+    dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+    if dist <= max_step_mm:
+        return target
+    k = max_step_mm / dist
+    return EeTarget(previous.x + dx * k, previous.y + dy * k, previous.z + dz * k, target.t)
+
+
+def apply_mode(anchor: EeTarget, delta: dict, mode: str, profile: ArmProfile) -> tuple[EeTarget, bool]:
     dx = float(delta.get("x", 0.0))
     dy = float(delta.get("y", 0.0))
     dz = float(delta.get("z", 0.0))
@@ -418,27 +594,27 @@ def apply_mode(anchor: EeTarget, delta: dict, mode: str) -> tuple[EeTarget, bool
 
     if mode in ("xyz", "xyz_rate", "x-only"):
         requested_x = anchor.x + dx * MM_PER_METER * MOTION_SCALE
-        target_x = clamp(requested_x, MIN_X_MM, MAX_X_MM)
+        target_x = clamp(requested_x, profile.min_xyz[0], profile.max_xyz[0])
         clamped |= abs(target_x - requested_x) > 1e-6
         requested_target.x = target_x
     if mode in ("xyz", "xyz_rate", "y-only"):
         requested_y = anchor.y + dy * MM_PER_METER * MOTION_SCALE
-        target_y = clamp(requested_y, MIN_Y_MM, MAX_Y_MM)
+        target_y = clamp(requested_y, profile.min_xyz[1], profile.max_xyz[1])
         clamped |= abs(target_y - requested_y) > 1e-6
         requested_target.y = target_y
     if mode in ("xyz", "xyz_rate", "z-only"):
         requested_z = anchor.z + dz * MM_PER_METER * MOTION_SCALE
-        target_z = clamp(requested_z, MIN_Z_MM, MAX_Z_MM)
+        target_z = clamp(requested_z, profile.min_xyz[2], profile.max_xyz[2])
         clamped |= abs(target_z - requested_z) > 1e-6
         requested_target.z = target_z
 
     radial = math.hypot(requested_target.x, requested_target.y)
-    if radial < MIN_RADIAL_MM:
+    if radial < profile.min_radial:
         if radial < 1e-6:
-            requested_target.x = MIN_RADIAL_MM
+            requested_target.x = profile.min_radial
             requested_target.y = 0.0
         else:
-            scale = MIN_RADIAL_MM / radial
+            scale = profile.min_radial / radial
             requested_target.x *= scale
             requested_target.y *= scale
         clamped = True
@@ -450,25 +626,25 @@ def controller_moved(delta: dict) -> bool:
     return any(abs(float(delta.get(axis, 0.0))) >= INPUT_MOVE_EPS_M for axis in ("x", "y", "z"))
 
 
-def home_target_from_payload(payload: dict, hand_angle: float) -> EeTarget:
+def home_target_from_payload(payload: dict, hand_angle: float, profile: ArmProfile) -> EeTarget:
     home = payload.get("home")
     if not isinstance(home, dict):
-        return EeTarget(HOME_X_MM, HOME_Y_MM, HOME_Z_MM, hand_angle)
+        return EeTarget(*profile.home, hand_angle)
 
     try:
         values = [float(home[axis]) for axis in ("x", "y", "z")]
     except (KeyError, TypeError, ValueError):
         print(f"[!] invalid home target; using server default: {home!r}")
-        return EeTarget(HOME_X_MM, HOME_Y_MM, HOME_Z_MM, hand_angle)
+        return EeTarget(*profile.home, hand_angle)
 
     if not all(math.isfinite(value) for value in values):
         print(f"[!] non-finite home target; using server default: {home!r}")
-        return EeTarget(HOME_X_MM, HOME_Y_MM, HOME_Z_MM, hand_angle)
+        return EeTarget(*profile.home, hand_angle)
 
     return EeTarget(
-        clamp(values[0], MIN_X_MM, MAX_X_MM),
-        clamp(values[1], MIN_Y_MM, MAX_Y_MM),
-        clamp(values[2], MIN_Z_MM, MAX_Z_MM),
+        clamp(values[0], profile.min_xyz[0], profile.max_xyz[0]),
+        clamp(values[1], profile.min_xyz[1], profile.max_xyz[1]),
+        clamp(values[2], profile.min_xyz[2], profile.max_xyz[2]),
         hand_angle,
     )
 
@@ -499,6 +675,10 @@ def sparkline(values: collections.deque[float], minimum: float, maximum: float) 
 
 
 def render_dashboard(state: TeleopState) -> None:
+    now = time.monotonic()
+    if now - getattr(state, "last_dashboard_time", 0.0) < DASHBOARD_MIN_INTERVAL_S:
+        return
+    state.last_dashboard_time = now
     lines = [
         "\x1b[2J\x1b[H",
         f"RoArm Teleop Dashboard [{state.arm_name}]",
@@ -507,22 +687,22 @@ def render_dashboard(state: TeleopState) -> None:
         f"gripper={'unknown' if state.gripper_closed is None else ('closed' if state.gripper_closed else 'open')}",
         "",
         "Current target",
-        f"  X {state.target.x:8.2f} |{axis_bar(state.target.x, MIN_X_MM, MAX_X_MM)}|",
-        f"  Y {state.target.y:8.2f} |{axis_bar(state.target.y, MIN_Y_MM, MAX_Y_MM)}|",
-        f"  Z {state.target.z:8.2f} |{axis_bar(state.target.z, MIN_Z_MM, MAX_Z_MM)}|",
+        f"  X {state.target.x:8.2f} |{axis_bar(state.target.x, state.profile.min_xyz[0], state.profile.max_xyz[0])}|",
+        f"  Y {state.target.y:8.2f} |{axis_bar(state.target.y, state.profile.min_xyz[1], state.profile.max_xyz[1])}|",
+        f"  Z {state.target.z:8.2f} |{axis_bar(state.target.z, state.profile.min_xyz[2], state.profile.max_xyz[2])}|",
         "",
         "Clutch anchor",
-        f"  X {state.control_anchor_target.x:8.2f} |{axis_bar(state.control_anchor_target.x, MIN_X_MM, MAX_X_MM)}|",
-        f"  Y {state.control_anchor_target.y:8.2f} |{axis_bar(state.control_anchor_target.y, MIN_Y_MM, MAX_Y_MM)}|",
-        f"  Z {state.control_anchor_target.z:8.2f} |{axis_bar(state.control_anchor_target.z, MIN_Z_MM, MAX_Z_MM)}|",
+        f"  X {state.control_anchor_target.x:8.2f} |{axis_bar(state.control_anchor_target.x, state.profile.min_xyz[0], state.profile.max_xyz[0])}|",
+        f"  Y {state.control_anchor_target.y:8.2f} |{axis_bar(state.control_anchor_target.y, state.profile.min_xyz[1], state.profile.max_xyz[1])}|",
+        f"  Z {state.control_anchor_target.z:8.2f} |{axis_bar(state.control_anchor_target.z, state.profile.min_xyz[2], state.profile.max_xyz[2])}|",
         "",
         f"Raw delta:      x={state.last_delta['x']:+.5f}  y={state.last_delta['y']:+.5f}  z={state.last_delta['z']:+.5f}",
         f"Filtered delta: x={state.filtered_delta['x']:+.5f}  y={state.filtered_delta['y']:+.5f}  z={state.filtered_delta['z']:+.5f}",
         "",
         "History",
-        f"  X {sparkline(state.history_x, MIN_X_MM, MAX_X_MM)}",
-        f"  Y {sparkline(state.history_y, MIN_Y_MM, MAX_Y_MM)}",
-        f"  Z {sparkline(state.history_z, MIN_Z_MM, MAX_Z_MM)}",
+        f"  X {sparkline(state.history_x, state.profile.min_xyz[0], state.profile.max_xyz[0])}",
+        f"  Y {sparkline(state.history_y, state.profile.min_xyz[1], state.profile.max_xyz[1])}",
+        f"  Z {sparkline(state.history_z, state.profile.min_xyz[2], state.profile.max_xyz[2])}",
         "",
     ]
     print("\n".join(lines), end="", flush=True)
@@ -596,7 +776,7 @@ def handle_gripper_message(
     if state.gripper_closed == closed:
         return
 
-    command = gripper_command(closed)
+    command = state.profile.gripper_command(closed, state.target, state.profile)
     try:
         ser.write((command + "\n").encode())
     except (OSError, serial.SerialException) as error:
@@ -604,7 +784,7 @@ def handle_gripper_message(
         return
 
     state.gripper_closed = closed
-    state.target.t = GRIPPER_CLOSED_RAD if closed else GRIPPER_OPEN_RAD
+    state.target.t = state.profile.gripper_closed if closed else state.profile.gripper_open
     state.control_anchor_target.t = state.target.t
     state.commands_sent += 1
     print(f"[gripper] arm={state.arm_name} closed={closed} command={command}")
@@ -639,13 +819,13 @@ async def execute_relative_move(state: TeleopState, ser: serial.Serial,
                                 path: list[EeTarget], duration: float) -> None:
     try:
         for target in path:
-            ser.write((joint_command(target) + "\n").encode())
+            ser.write((state.profile.move_command(target, state.profile) + "\n").encode())
             state.target = target
             state.commands_sent += 1
             await asyncio.sleep(duration / len(path))
         deadline = time.monotonic() + MOVE_FEEDBACK_TIMEOUT_S
         while time.monotonic() < deadline:
-            actual = extract_target_from_feedback(request_feedback(ser))
+            actual = extract_target_from_feedback(request_feedback(ser), state.profile)
             if actual is not None and all(
                     abs(getattr(actual, axis) - getattr(state.target, axis)) <= 3.0
                     for axis in ("x", "y", "z")):
@@ -692,12 +872,13 @@ def handle_relative_move(payload: dict, state: TeleopState, ser: serial.Serial, 
         path = [EeTarget(start.x + values[0]*i/15, start.y + values[1]*i/15,
                          start.z + values[2]*i/15, start.t) for i in range(1, 16)]
         for target in path:
-            if not (MIN_X_MM <= target.x <= MAX_X_MM and
-                    MIN_Y_MM <= target.y <= MAX_Y_MM and
-                    MIN_Z_MM <= target.z <= MAX_Z_MM and
-                    math.hypot(target.x, target.y) >= MIN_RADIAL_MM):
+            lo, hi = state.profile.min_xyz, state.profile.max_xyz
+            if not (lo[0] <= target.x <= hi[0] and
+                    lo[1] <= target.y <= hi[1] and
+                    lo[2] <= target.z <= hi[2] and
+                    math.hypot(target.x, target.y) >= state.profile.min_radial):
                 raise ValueError("move exceeds workspace")
-            solve_ik(target)
+            state.profile.check_target(target)
     except (KeyError, TypeError, ValueError) as error:
         reject(str(error))
         return
@@ -768,8 +949,8 @@ def handle_teleop_message(payload: dict, state: TeleopState, ser: serial.Serial)
     }
 
     if payload.get("recenter"):
-        current_hand_angle = HOME_T_RAD
-        state.target = home_target_from_payload(payload, current_hand_angle)
+        current_hand_angle = state.profile.home_t
+        state.target = home_target_from_payload(payload, current_hand_angle, state.profile)
         state.control_anchor_target = EeTarget(
             state.target.x,
             state.target.y,
@@ -778,7 +959,7 @@ def handle_teleop_message(payload: dict, state: TeleopState, ser: serial.Serial)
         )
         reset_delta_filter(state)
         try:
-            command = joint_command(state.target)
+            command = state.profile.move_command(state.target, state.profile)
         except KinematicsError as error:
             log_ik_rejection(payload, state.target, error)
             return
@@ -820,16 +1001,21 @@ def handle_teleop_message(payload: dict, state: TeleopState, ser: serial.Serial)
 
     previous_target = EeTarget(state.target.x, state.target.y, state.target.z, state.target.t)
     mode = str(payload.get("mode", "xyz"))
-    new_target, clamped = apply_mode(state.control_anchor_target, filtered_delta, mode)
+    new_target, clamped = apply_mode(state.control_anchor_target, filtered_delta, mode, state.profile)
     if clamped:
         state.clamp_events += 1
         log_clamp(payload, previous_target, new_target, str(payload.get("mode", "xyz")))
+
+    new_target, projected = project_to_reachable(new_target, previous_target, state.profile)
+    if projected:
+        state.clamp_events += 1
+    new_target = limit_step(new_target, previous_target, MAX_STEP_MM)
 
     if same_target(previous_target, new_target):
         return
 
     try:
-        command = joint_command(new_target)
+        command = state.profile.move_command(new_target, state.profile)
     except KinematicsError as error:
         state.clamp_events += 1
         log_ik_rejection(payload, new_target, error)
@@ -1023,17 +1209,19 @@ async def rover_watchdog(
                 print(f"[!] rover serial refresh failed: {error}")
 
 
-def initialize_arm(name: str, ser: serial.Serial) -> TeleopState:
-    state = TeleopState(name)
+def initialize_arm(name: str, ser: serial.Serial, profile: ArmProfile) -> TeleopState:
+    if profile.home_from_firmware:
+        return initialize_arm_from_firmware_home(name, ser, profile)
+    state = TeleopState(name, profile)
     # T:100 uses the firmware's fixed joint home, not our configured XYZ home.
-    command = json.loads(joint_command(state.target))
+    command = json.loads(profile.move_command(state.target, profile))
     command["spd"] = HOME_JOINT_SPEED
     send_json(ser, command)
     state.commands_sent += 1
     deadline = time.monotonic() + HOME_FEEDBACK_TIMEOUT_S
     last_feedback = None
     while time.monotonic() < deadline:
-        feedback_target = extract_target_from_feedback(request_feedback(ser))
+        feedback_target = extract_target_from_feedback(request_feedback(ser), profile)
         if feedback_target is not None:
             last_feedback = feedback_target
         if feedback_target is not None and all(
@@ -1061,8 +1249,27 @@ def initialize_arm(name: str, ser: serial.Serial) -> TeleopState:
     return state
 
 
+def initialize_arm_from_firmware_home(name: str, ser: serial.Serial, profile: ArmProfile) -> TeleopState:
+    """Models whose XYZ home we do not know: use the firmware's own home pose."""
+    send_json(ser, {"T": 100})
+    time.sleep(HOME_FEEDBACK_TIMEOUT_S / 2)
+    deadline = time.monotonic() + HOME_FEEDBACK_TIMEOUT_S
+    feedback = None
+    while feedback is None and time.monotonic() < deadline:
+        feedback = extract_target_from_feedback(request_feedback(ser), profile)
+    if feedback is None:
+        raise RuntimeError(f"{name}: no feedback after firmware home; cannot determine {profile.name} home pose")
+    profile = dataclasses.replace(profile, home=(feedback.x, feedback.y, feedback.z), home_t=feedback.t)
+    state = TeleopState(name, profile)
+    state.gripper_closed = False
+    print(f"[init] {name} {profile.name} firmware home={profile.home} gripper={profile.home_t}")
+    append_history(state)
+    render_dashboard(state)
+    return state
+
+
 def main():
-    global COMMAND_LOG_FILE
+    global COMMAND_LOG_FILE, EMA_ALPHA, MAX_STEP_MM, JOINT_SPD, JOINT_ACC
     parser = argparse.ArgumentParser(description="RoArm teleop socket server")
     parser.add_argument("--socket-type", choices=["raw", "ws", "wss"], default="ws")
     parser.add_argument("--port", type=int, default=LISTEN_PORT)
@@ -1080,6 +1287,19 @@ def main():
         help="left-arm serial device; omit for right-arm-only operation",
     )
     parser.add_argument("--baud", type=int, default=BAUD_RATE)
+    parser.add_argument("--ema-alpha", type=float, default=EMA_ALPHA,
+                        help="teleop delta smoothing, 0<a<=1 (1 = off)")
+    parser.add_argument("--max-step-mm", type=float, default=MAX_STEP_MM,
+                        help="max target travel per teleop message, 0 = unlimited")
+    parser.add_argument("--joint-spd", type=int, default=JOINT_SPD)
+    parser.add_argument("--joint-acc", type=int, default=JOINT_ACC,
+                        help="firmware acceleration for joint moves (0 = max)")
+    parser.add_argument("--arm-model", choices=sorted(ARM_PROFILES), default="m2",
+                        help="arm model for both arms unless overridden below")
+    parser.add_argument("--right-arm-model", choices=sorted(ARM_PROFILES), default=None)
+    parser.add_argument("--left-arm-model", choices=sorted(ARM_PROFILES), default=None)
+    parser.add_argument("--arm-config", type=str, default=None,
+                        help="JSON file of per-model profile overrides, e.g. {\"m3\": {\"min_radial\": 60}}")
     parser.add_argument(
         "--rover-serial",
         type=str,
@@ -1096,6 +1316,10 @@ def main():
     parser.add_argument("--cert", type=str, default=None)
     parser.add_argument("--key", type=str, default=None)
     args = parser.parse_args()
+    if not 0.0 < args.ema_alpha <= 1.0:
+        parser.error("--ema-alpha must be in (0, 1]")
+    EMA_ALPHA, MAX_STEP_MM = args.ema_alpha, args.max_step_mm
+    JOINT_SPD, JOINT_ACC = args.joint_spd, args.joint_acc
 
     args.command_log.parent.mkdir(parents=True, exist_ok=True)
     COMMAND_LOG_FILE = args.command_log.open("a", encoding="utf-8")
@@ -1130,7 +1354,12 @@ def main():
         time.sleep(2)
     for name, ser in list(serial_ports.items()):
         try:
-            states[name] = initialize_arm(name, ser)
+            model = (args.right_arm_model if name == "right" else args.left_arm_model) or args.arm_model
+            profile = load_arm_profile(model, args.arm_config)
+            if not profile.verified:
+                print(f"[!] {name}: profile {model} is UNVERIFIED against hardware; "
+                      "check its limits and command layout before driving the arm")
+            states[name] = initialize_arm(name, ser, profile)
         except Exception as error:
             print(f"[!] {name} arm initialization failed: {error}")
             try:
