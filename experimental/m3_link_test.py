@@ -45,6 +45,7 @@ from m3_link import DEFAULT_ACC_WIRE, DEFAULT_SPD_WIRE, encode_t122, parse_feedb
 class Port:
     def __init__(self, path: str, baud: int):
         self.ser = serial.Serial(path, baud, timeout=0.02)
+        self.baud = baud
         self.buf = bytearray()
 
     def send(self, payload: bytes) -> float:
@@ -155,7 +156,9 @@ def step_float(port: Port, fb0, gripper_h: float):
 
 def step_rates(port: Port, fb0, gripper_h: float, rates, seconds: float):
     print("\n[5] Command rate: re-sending the current pose (no motion), feedback polled at 8 Hz")
-    print("    target Hz  achieved Hz  write ms (avg)  feedback ok")
+    print("    NOTE: 'achieved' only shows the host wrote the bytes; a write returns at once into the OS")
+    print("    buffer. The honest signs of saturation are feedback replies going missing and line use.")
+    print("    target Hz  achieved Hz  write ms (avg)  feedback ok  line use")
     cmd = hold_command(fb0, gripper_h)
     best = 0
     for hz in rates:
@@ -177,9 +180,10 @@ def step_rates(port: Port, fb0, gripper_h: float, rates, seconds: float):
                 time.sleep(0.0005)
         wall = time.perf_counter() - t0
         achieved = sent / wall
-        good = achieved >= 0.9 * hz and fb_ok >= 0.8 * fb_try
+        util = hz * len(cmd) / (port.baud / 10.0) * 100.0
+        good = achieved >= 0.9 * hz and fb_ok >= 0.9 * fb_try
         best = hz if good else best
-        print(f"    {hz:8.0f}  {achieved:11.1f}  {statistics.mean(writes):14.1f}  {fb_ok}/{fb_try}"
+        print(f"    {hz:8.0f}  {achieved:11.1f}  {statistics.mean(writes):14.1f}  {fb_ok}/{fb_try:<5} line {util:3.0f}%"
               + ("" if good else "   <- falling behind"))
     print(f"    highest comfortable rate: about {best:.0f} Hz" if best else
           "    could not sustain even the lowest rate")
@@ -209,18 +213,21 @@ def step_pose_fit(port: Port, kin: M3Kinematics, seconds: float):
     results = []
     for signs in itertools.product((1, -1), repeat=5):
         P = np.array([kin.fk(q * np.array(signs))[0] for q in Q])
-        off = (X - P).mean(axis=0)
-        rms = float(np.sqrt(((X - P - off) ** 2).sum(axis=1).mean()))
-        results.append((rms, signs, off))
+        for axes in itertools.product((1, -1), repeat=3):      # firmware x/y/z axis signs
+            Xa = X * np.array(axes)
+            off = (Xa - P).mean(axis=0)
+            rms = float(np.sqrt(((Xa - P - off) ** 2).sum(axis=1).mean()))
+            results.append((rms, signs, axes, off))
     results.sort(key=lambda r: r[0])
-    for rms, signs, off in results[:3]:
-        print(f"    signs {list(signs)}  residual rms {rms * 1000:6.1f} mm  constant offset {np.round(off * 1000, 1).tolist()} mm")
+    for rms, signs, axes, off in results[:4]:
+        print(f"    joint signs {list(signs)}  fw xyz signs {list(axes)}  rms {rms * 1000:6.1f} mm  "
+              f"offset {np.round(off * 1000, 1).tolist()} mm")
     best = results[0]
-    if best[1] == (1, 1, 1, 1, 1) and best[0] < 0.01:
-        print("    -> model matches the arm (all signs +1, residual under 10 mm). Conventions look right.")
+    print(f"    -> best fit: joint signs {list(best[1])}, firmware xyz signs {list(best[2])}, rms {best[0] * 1000:.1f} mm.")
+    if best[0] < 0.01:
+        print("       Good fit (<10 mm). Report these signs; (1,1,1,1,1) / (1,1,1) means no correction is needed.")
     else:
-        print("    -> NOT a clean match. If another sign set fits much better, tell the developer which; if")
-        print("       every residual is large, the zero offsets differ and m3_kinematics needs Q_OFFSET_RAD.")
+        print("       No clean fit: the joint zero offsets probably differ. Send this output to the developer.")
 
 
 def main() -> None:

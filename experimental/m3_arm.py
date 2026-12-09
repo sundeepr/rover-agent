@@ -27,6 +27,7 @@ class M3ArmOptions:
     acc: float = DEFAULT_ACC_WIRE
     resolution: str = "float"          # "float" | "round" | "int"
     gripper_wire: str = "same"         # "same" | "inverted"; see m3_link.M3SerialLink
+    fw_xyz_sign: tuple = (1.0, 1.0, 1.0)   # firmware x/y/z axis signs vs the model (m3_link_test --pose-fit)
     startup_feedback_timeout_s: float = 3.0
     resync_after_idle_s: float = 0.5   # adopt real joint angles only after the arm settled
 
@@ -43,6 +44,7 @@ class M3Arm:
             gripper_wire=self.opts.gripper_wire)
         self.teleop: M3ArmTeleop | None = None
         self.xyz_offset_m = np.zeros(3)     # model frame minus firmware frame
+        self._sign = np.ones(3)
         self.home_xyz_mm = np.zeros(3)
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -64,8 +66,9 @@ class M3Arm:
                                f"{self.opts.startup_feedback_timeout_s}s; is this an M3 on this port?")
         self.teleop = M3ArmTeleop(cfg=self.teleop_cfg, q_init_fw=fb.q_rad)
         model_xyz, _ = self.teleop.tool_pose()
+        self._sign = np.asarray(self.opts.fw_xyz_sign, float)
         if fb.xyz_mm is not None:
-            self.xyz_offset_m = model_xyz - fb.xyz_mm / 1000.0
+            self.xyz_offset_m = model_xyz - self._sign * fb.xyz_mm / 1000.0
             self.home_xyz_mm = fb.xyz_mm.copy()
         else:
             self.home_xyz_mm = model_xyz * 1000.0
@@ -87,7 +90,7 @@ class M3Arm:
     def set_xyz_goal_mm(self, xyz_fw_mm) -> None:
         """Legacy delta path: a position goal in the firmware's x/y/z frame (mm)."""
         if self.teleop is not None:
-            self.teleop.set_position_goal(np.asarray(xyz_fw_mm, float) / 1000.0 + self.xyz_offset_m)
+            self.teleop.set_position_goal(self._sign * np.asarray(xyz_fw_mm, float) / 1000.0 + self.xyz_offset_m)
 
     def request_home(self) -> None:
         if self.teleop is not None:
