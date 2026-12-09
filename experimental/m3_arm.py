@@ -22,8 +22,8 @@ from m3_teleop import M3ArmTeleop, M3TeleopConfig
 # see m3_link_test.py --pose-fit): firmware z is measured from the shoulder axis (123.1 mm above
 # the model origin) and its point lies (0, 43.4, 6.3) mm from the model's tool point, expressed in
 # the tool frame. Joint signs and zeros needed no correction.
-FW_ORIGIN_OFFSET_M = np.array([0.0, 0.0, -0.1231])
-FW_TOOL_OFFSET_M = np.array([0.0, 0.0434, 0.0063])
+FW_ORIGIN_OFFSET_M = np.array([0.0, 0.0, -0.12225])
+FW_TOOL_OFFSET_M = np.array([0.0, 0.0434, 0.0071])
 
 
 @dataclass
