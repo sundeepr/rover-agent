@@ -77,13 +77,14 @@ class M3TeleopConfig:
     # is not closing) for edge_on_ticks in a row; cleared after edge_off_ticks of normal motion.
     edge_err_m: float = 0.010
     edge_stall_rad: float = 0.0015     # joint motion per 10 ms tick below which the arm is "stalled"
+    edge_use_limit: bool = False       # also count "a joint is clipped at its limit" as stalled
     edge_on_ticks: int = 5
     edge_off_ticks: int = 8
     # Physical block: the arm's measured tool is this far behind where it was told to go while it
     # is (nearly) not moving -> it hit something the model does not know about (joint limit, table).
-    block_lead_m: float = 0.020
-    block_speed_rad_s: float = 0.15
-    block_on_ticks: int = 25
+    block_lead_m: float = 0.030
+    block_speed_rad_s: float = 0.03
+    block_on_ticks: int = 80           # 0.8 s truly stationary: a slow-starting arm never does this
     stage1_scale: float = 0.5
     pos_reach_limit: float | None = 0.06      # m the target may run ahead of the ARM'S MEASURED position
     rot_reach_limit: float | None = 0.4       # rad
@@ -204,7 +205,8 @@ class M3ArmTeleop:
 
     def _update_edge(self, res, q_before: np.ndarray, dt_scale: float, now: float) -> None:
         stalled = float(np.linalg.norm(res.q - q_before)) < self.cfg.edge_stall_rad * dt_scale
-        blocked = res.pos_error_m > self.cfg.edge_err_m and (stalled or res.at_limit)
+        blocked = res.pos_error_m > self.cfg.edge_err_m and (
+            stalled or (self.cfg.edge_use_limit and res.at_limit))
         # Physical block, from feedback: commanded tool far ahead of the measured tool, not moving.
         lead = 0.0
         if self._q_meas is not None and now - self._q_meas_time < self.cfg.measured_max_age_s:
