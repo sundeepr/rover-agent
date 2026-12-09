@@ -220,26 +220,43 @@ def step_pose_fit(port: Port, kin: M3Kinematics, seconds: float):
     if len(samples) < 20:
         print("    too few samples"); return
     Q = np.array([s[0] for s in samples]); X = np.array([s[1] for s in samples]) / 1000.0
-    print(f"    {len(samples)} samples; joint spread (deg): "
+    out = Path(f"pose_fit_samples_{Path(port.ser.port).name}.json")
+    out.write_text(json.dumps({"q_rad": Q.tolist(), "fw_xyz_m": X.tolist()}))
+    print(f"    {len(samples)} samples (saved to {out}); joint spread (deg): "
           + ", ".join(f"{math.degrees(np.ptp(Q[:, j])):.0f}" for j in range(5)))
+    # The firmware's x/y/z is a different tool point from the model's, and its z origin may
+    # differ, so for every sign combination solve  X = p(q) + R(q) d + c  for the tool-frame
+    # offset d and the world offset c (a linear least-squares problem).
     results = []
     for signs in itertools.product((1, -1), repeat=5):
-        P = np.array([kin.fk(q * np.array(signs))[0] for q in Q])
-        for axes in itertools.product((1, -1), repeat=3):      # firmware x/y/z axis signs
-            Xa = X * np.array(axes)
-            off = (Xa - P).mean(axis=0)
-            rms = float(np.sqrt(((Xa - P - off) ** 2).sum(axis=1).mean()))
-            results.append((rms, signs, axes, off))
+        P, Rm = [], []
+        for q in Q:
+            p_, r_ = kin.fk_matrix(q * np.array(signs))
+            P.append(p_); Rm.append(r_)
+        P = np.array(P)
+        A = np.vstack([np.hstack([r_, np.eye(3)]) for r_ in Rm])
+        for axes in itertools.product((1, -1), repeat=3):
+            b = ((X * np.array(axes)) - P).reshape(-1)
+            sol = np.linalg.lstsq(A, b, rcond=None)[0]
+            rms = float(np.sqrt(((A @ sol - b) ** 2).reshape(-1, 3).sum(axis=1).mean()))
+            results.append((rms, signs, axes, sol[:3], sol[3:]))
     results.sort(key=lambda r: r[0])
-    for rms, signs, axes, off in results[:4]:
-        print(f"    joint signs {list(signs)}  fw xyz signs {list(axes)}  rms {rms * 1000:6.1f} mm  "
-              f"offset {np.round(off * 1000, 1).tolist()} mm")
+    for rms, signs, axes, d, c in results[:4]:
+        print(f"    joint signs {list(signs)}  fw xyz signs {list(axes)}  rms {rms * 1000:6.2f} mm  "
+              f"tool offset {np.round(d * 1000, 1).tolist()}  origin offset {np.round(c * 1000, 1).tolist()} mm")
     best = results[0]
-    print(f"    -> best fit: joint signs {list(best[1])}, firmware xyz signs {list(best[2])}, rms {best[0] * 1000:.1f} mm.")
-    if best[0] < 0.01:
-        print("       Good fit (<10 mm). Report these signs; (1,1,1,1,1) / (1,1,1) means no correction is needed.")
+    # Flipping the base, the roll and the firmware y axis together is the same arm seen in a mirror,
+    # so that twin always fits equally well; compare against the best genuinely different answer.
+    mirror = ((-best[1][0], *best[1][1:4], -best[1][4]), (best[2][0], -best[2][1], best[2][2]))
+    runner_up = next((r for r in results[1:] if (r[1], r[2]) not in {(best[1], best[2]), mirror}), None)
+    print(f"    -> best: joint signs {list(best[1])}, firmware xyz signs {list(best[2])}, rms {best[0] * 1000:.2f} mm"
+          + (f"; next-best differs by {(runner_up[0] - best[0]) * 1000:.2f} mm" if runner_up else ""))
+    if best[0] < 0.003 and best[1] == (1, 1, 1, 1, 1) and best[2] == (1, 1, 1):
+        print("       CLEAN FIT: the model matches this arm (signs +1, no zero offsets).")
+    elif best[0] < 0.003:
+        print("       Clean fit, but with sign changes. Send this output to the developer.")
     else:
-        print("       No clean fit: the joint zero offsets probably differ. Send this output to the developer.")
+        print("       No clean fit (>3 mm): joint zero offsets probably differ. Send this output and the saved file.")
 
 
 def main() -> None:

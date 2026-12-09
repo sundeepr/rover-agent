@@ -18,6 +18,14 @@ from m3_link import DEFAULT_ACC_WIRE, DEFAULT_SPD_WIRE, M3SerialLink
 from m3_teleop import M3ArmTeleop, M3TeleopConfig
 
 
+# The firmware's x/y/z vs the model's tool point, fitted from two real poses (residual 0.03 mm;
+# see m3_link_test.py --pose-fit): firmware z is measured from the shoulder axis (123.1 mm above
+# the model origin) and its point lies (0, 43.4, 6.3) mm from the model's tool point, expressed in
+# the tool frame. Joint signs and zeros needed no correction.
+FW_ORIGIN_OFFSET_M = np.array([0.0, 0.0, -0.1231])
+FW_TOOL_OFFSET_M = np.array([0.0, 0.0434, 0.0063])
+
+
 @dataclass
 class M3ArmOptions:
     control_hz: float = 100.0
@@ -27,7 +35,6 @@ class M3ArmOptions:
     acc: float = DEFAULT_ACC_WIRE
     resolution: str = "float"          # "float" | "round" | "int"
     gripper_wire: str = "same"         # "same" | "inverted"; see m3_link.M3SerialLink
-    fw_xyz_sign: tuple = (1.0, 1.0, 1.0)   # firmware x/y/z axis signs vs the model (m3_link_test --pose-fit)
     startup_feedback_timeout_s: float = 3.0
     resync_after_idle_s: float = 0.5   # adopt real joint angles only after the arm settled
 
@@ -43,8 +50,6 @@ class M3Arm:
             spd=self.opts.spd, acc=self.opts.acc, resolution=self.opts.resolution,
             gripper_wire=self.opts.gripper_wire)
         self.teleop: M3ArmTeleop | None = None
-        self.xyz_offset_m = np.zeros(3)     # model frame minus firmware frame
-        self._sign = np.ones(3)
         self.home_xyz_mm = np.zeros(3)
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -66,12 +71,7 @@ class M3Arm:
                                f"{self.opts.startup_feedback_timeout_s}s; is this an M3 on this port?")
         self.teleop = M3ArmTeleop(cfg=self.teleop_cfg, q_init_fw=fb.q_rad)
         model_xyz, _ = self.teleop.tool_pose()
-        self._sign = np.asarray(self.opts.fw_xyz_sign, float)
-        if fb.xyz_mm is not None:
-            self.xyz_offset_m = model_xyz - self._sign * fb.xyz_mm / 1000.0
-            self.home_xyz_mm = fb.xyz_mm.copy()
-        else:
-            self.home_xyz_mm = model_xyz * 1000.0
+        self.home_xyz_mm = fb.xyz_mm.copy() if fb.xyz_mm is not None else self._fw_from_model(self.teleop.q) * 1000.0
         self._last_fb_stamp = fb.t_mono
         self._thread = threading.Thread(target=self._run, name=f"m3-arm-{self.name}", daemon=True)
         self._thread.start()
@@ -82,6 +82,19 @@ class M3Arm:
             self._thread.join(timeout=1.0)
         self.link.stop()
 
+    # ---- firmware x/y/z <-> model tool point ----------------------------------------------
+    def _fw_from_model(self, q_sim: np.ndarray) -> np.ndarray:
+        """Firmware-style x/y/z (m) for a model pose: its z origin sits at the shoulder axis and its
+        point is FW_TOOL_OFFSET_M along the tool from the model's tool point."""
+        p, rot = self.teleop.kin.fk_matrix(q_sim)
+        return p + rot @ FW_TOOL_OFFSET_M + FW_ORIGIN_OFFSET_M
+
+    def _model_goal_from_fw(self, xyz_fw_mm) -> np.ndarray:
+        """Model tool-point goal that puts the firmware's point at `xyz_fw_mm`. Uses the current
+        tool orientation for the (small) tool-frame offset."""
+        _, rot = self.teleop.kin.fk_matrix(self.teleop.q)
+        return np.asarray(xyz_fw_mm, float) / 1000.0 - FW_ORIGIN_OFFSET_M - rot @ FW_TOOL_OFFSET_M
+
     # ---- inputs (from the asyncio thread) --------------------------------------------
     def on_quest_pose(self, msg: dict) -> None:
         if self.teleop is not None:
@@ -90,7 +103,7 @@ class M3Arm:
     def set_xyz_goal_mm(self, xyz_fw_mm) -> None:
         """Legacy delta path: a position goal in the firmware's x/y/z frame (mm)."""
         if self.teleop is not None:
-            self.teleop.set_position_goal(self._sign * np.asarray(xyz_fw_mm, float) / 1000.0 + self.xyz_offset_m)
+            self.teleop.set_position_goal(self._model_goal_from_fw(xyz_fw_mm))
 
     def request_home(self) -> None:
         if self.teleop is not None:

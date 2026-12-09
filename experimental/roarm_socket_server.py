@@ -1345,8 +1345,6 @@ def main():
                    help="how joint degrees are written; 'int' is the proven 1-degree path")
     g.add_argument("--m3-gripper-wire", choices=["same", "inverted"], default="same",
                    help="gripper feedback vs command convention; find it with m3_link_test.py")
-    g.add_argument("--m3-fw-xyz-sign", type=float, nargs=3, default=[1.0, 1.0, 1.0], metavar=("X", "Y", "Z"),
-                   help="firmware x/y/z axis signs vs the model, e.g. 1 1 -1 (from m3_link_test.py --pose-fit)")
     g.add_argument("--m3-scale", type=float, default=1.0, help="hand-to-arm motion gain")
     g.add_argument("--m3-precision", type=float, default=0.3, help="gain multiplier while precision is held")
     g.add_argument("--m3-no-orientation", action="store_true", help="position only, ignore controller rotation")
@@ -1427,8 +1425,7 @@ def main():
                         send_hz=args.m3_send_hz, feedback_hz=args.m3_feedback_hz,
                         spd=args.m3_spd if args.m3_spd is not None else DEFAULT_SPD_WIRE,
                         acc=args.m3_acc if args.m3_acc is not None else DEFAULT_ACC_WIRE,
-                        resolution=args.m3_angle_format, gripper_wire=args.m3_gripper_wire,
-                        fw_xyz_sign=tuple(args.m3_fw_xyz_sign)))
+                        resolution=args.m3_angle_format, gripper_wire=args.m3_gripper_wire))
             else:
                 states[name] = initialize_arm(name, ser, profile)
         except Exception as error:

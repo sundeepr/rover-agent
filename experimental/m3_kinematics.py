@@ -164,6 +164,11 @@ class M3Kinematics:
         mujoco.mju_mat2Quat(quat, self.data.site_xmat[self._tcp])
         return pos, quat
 
+    def fk_matrix(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Tool point position (m) and tool rotation matrix (3x3, columns = tool axes in base frame)."""
+        self._set(q)
+        return self.data.site_xpos[self._tcp].copy(), self.data.site_xmat[self._tcp].reshape(3, 3).copy()
+
     def wrist_pos(self, q: np.ndarray) -> np.ndarray:
         """Position of the wrist tilt pivot: a sensible pivot for rotation-about-wrist."""
         self._set(q)
