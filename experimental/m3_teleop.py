@@ -39,7 +39,8 @@ _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from third_party.vr_teleop_kit.pose_mapping import ClutchPoseMapper  # noqa: E402
+from third_party.vr_teleop_kit.pose_mapping import (  # noqa: E402
+    ClutchPoseMapper, quat_conj, quat_mul, quat_to_rotvec, rotvec_to_quat)
 
 from m3_kinematics import HOME_Q_RAD, IkConfig, M3Kinematics, N_JOINTS  # noqa: E402
 
@@ -65,6 +66,14 @@ class M3TeleopConfig:
     scale_rotation: float = 1.0
     precision_factor: float = 0.3
     use_orientation: bool = True
+    # Learning stages, each unlocking more of the controller:
+    #   1  position only, slow (stage_scale1), wrist held fixed
+    #   2  position only, full speed, wrist held fixed
+    #   3  + wrist pitch follows your hand's pitch (roll stays held)
+    #   4  + wrist roll follows your hand's roll about the tool axis
+    #   5  full orientation tracking (everything the hand does, incl. unreachable parts)
+    stage: int = 4
+    stage1_scale: float = 0.5
     pos_reach_limit: float | None = 0.25      # m the target may run ahead of the arm
     rot_reach_limit: float | None = 0.6       # rad
     pose_filter_alpha: float = 0.6            # 1.0 = no filtering
@@ -105,6 +114,8 @@ class M3ArmTeleop:
         self._quat_f: np.ndarray | None = None
         self._engaged = False
         self._precision = False
+        self._q_lock = np.array([1.0, 0.0, 0.0, 0.0])    # wrist orientation captured at engage
+        self._base0 = 0.0                                 # base angle at engage
         self._home_prev = False
         self._ramp: tuple[np.ndarray, float] | None = None   # (start q, start time)
         self._stale = False
@@ -155,7 +166,36 @@ class M3ArmTeleop:
         if yaw is not None:
             self.mapper.set_R(self.r_calib @ rot_y(-yaw))
         self.mapper.engage(pos, quat_wxyz, ee_pos, ee_quat, pivot_armbase=None)
+        self._q_lock = ee_quat.copy()
+        self._base0 = float(self.q[0])
         self._engaged = True
+
+    def _staged_orientation(self, t_quat: np.ndarray) -> np.ndarray | None:
+        """Orientation target for the current learning stage.
+
+        The wrist is held at its engage orientation (turned with the base, so moving sideways
+        does not twist the tool). Stages 3 and 4 then add only the parts of your hand rotation
+        the 5-DoF wrist can actually do: pitch about the arm's tilt axis and roll about the
+        tool axis. Everything else (the part the base handles, or no joint can do) is dropped."""
+        stage = self.cfg.stage
+        if stage >= 5:
+            return t_quat
+        q_hold = quat_mul(np.array([math.cos((self.q[0] - self._base0) / 2), 0.0, 0.0,
+                                    math.sin((self.q[0] - self._base0) / 2)]), self._q_lock)
+        if stage <= 2:
+            return q_hold
+        pos, rot = self.kin.fk_matrix(self.q)
+        delta = quat_to_rotvec(quat_mul(t_quat, quat_conj(q_hold)))
+        radial = np.array([pos[0], pos[1], 0.0])
+        n = float(np.linalg.norm(radial))
+        out = np.zeros(3)
+        if n > 0.02:
+            pitch_axis = np.cross([0.0, 0.0, 1.0], radial / n)
+            out += float(delta @ pitch_axis) * pitch_axis
+        if stage >= 4:
+            roll_axis = rot[:, 1]
+            out += float(delta @ roll_axis) * roll_axis
+        return quat_mul(rotvec_to_quat(out), q_hold)
 
     def _filter(self, pos: np.ndarray, quat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         a = self.cfg.pose_filter_alpha
@@ -223,6 +263,8 @@ class M3ArmTeleop:
                     if not self._engaged or (precision != self._precision):
                         self._precision = precision
                         k = self.cfg.precision_factor if precision else 1.0
+                        if self.cfg.stage <= 1:
+                            k *= self.cfg.stage1_scale
                         self.mapper.scale = self.cfg.scale * k
                         self.mapper.scale_rotation = self.cfg.scale_rotation * k
                         self._anchor(pos_f, quat_f, yaw)
@@ -230,8 +272,8 @@ class M3ArmTeleop:
                     target = self.mapper.target(pos_f, quat_f, ee_pos, ee_quat)
                     if target is not None:
                         t_pos, t_quat = target
-                        res = self.kin.step(self.q, t_pos, t_quat if self.cfg.use_orientation else None,
-                                            dt_scale=dt_scale)
+                        goal_quat = self._staged_orientation(t_quat) if self.cfg.use_orientation else None
+                        res = self.kin.step(self.q, t_pos, goal_quat, dt_scale=dt_scale)
                         self.q = res.q
                         info.update(pos_err_mm=res.pos_error_m * 1000, rot_err=res.rot_error_rad,
                                     sing=res.singularity, at_limit=res.at_limit)

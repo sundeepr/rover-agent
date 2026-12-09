@@ -1348,6 +1348,9 @@ def main():
     g.add_argument("--m3-scale", type=float, default=1.0, help="hand-to-arm motion gain")
     g.add_argument("--m3-precision", type=float, default=0.3, help="gain multiplier while precision is held")
     g.add_argument("--m3-no-orientation", action="store_true", help="position only, ignore controller rotation")
+    g.add_argument("--m3-stage", type=int, choices=[1, 2, 3, 4, 5], default=1,
+                   help="learning stage: 1 position only, slow; 2 position only; 3 + wrist pitch; "
+                        "4 + wrist roll; 5 full orientation tracking")
     g.add_argument("--m3-gripper-open-deg", type=float, default=None,
                    help="firmware gripper angle when open (gripper is left alone until both are set)")
     g.add_argument("--m3-gripper-closed-deg", type=float, default=None)
@@ -1418,7 +1421,7 @@ def main():
                     name, ser, profile,
                     M3TeleopConfig(
                         scale=args.m3_scale, precision_factor=args.m3_precision,
-                        use_orientation=not args.m3_no_orientation,
+                        use_orientation=not args.m3_no_orientation, stage=args.m3_stage,
                         gripper_open_wire_deg=args.m3_gripper_open_deg,
                         gripper_closed_wire_deg=args.m3_gripper_closed_deg),
                     M3ArmOptions(
