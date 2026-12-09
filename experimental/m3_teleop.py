@@ -1,0 +1,270 @@
+"""Quest controller pose -> RoArm-M3 joint targets (pure logic, no I/O).
+
+Adapted from the control flow of vr-teleop-kit (Apache-2.0,
+https://github.com/Dream-Machines-Robotics/vr-teleop-kit, see third_party/vr_teleop_kit/NOTICE.md):
+clutch-relative mapping with a reach limit, a per-engage yaw correction from the headset,
+a precision modifier, a staleness guard, and a go-home ramp. The mapping math itself is the
+vendored, unmodified `ClutchPoseMapper`.
+
+Message (one per Quest frame, per hand), JSON from the Quest app:
+
+    {"type":"quest_pose","arm":"right","seq":12,"time_ms":123456,
+     "engaged":true,            # clutch held (the app decides which button this is)
+     "precision":false,         # fine-motion modifier
+     "pos":[x,y,z],             # controller position, Quest/OpenXR LOCAL space, metres
+     "quat":[x,y,z,w],          # controller orientation (OpenXR order)
+     "viewer_quat":[x,y,z,w],   # headset orientation; only its yaw is used
+     "gripper":0.0,             # 0 open .. 1 closed, only applied while engaged
+     "home":false}              # rising edge starts the go-home ramp
+
+Coordinate convention: Quest world is y-up, -z forward (same as WebXR). `r_calib` rotates
+Quest world vectors into the arm base frame; the default assumes the operator faces the
+front of the arm (arm +x forward, +y left, +z up).
+
+UNVERIFIED AGAINST HARDWARE. Everything here runs offline against the kinematic model only.
+"""
+
+from __future__ import annotations
+
+import math
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from third_party.vr_teleop_kit.pose_mapping import ClutchPoseMapper  # noqa: E402
+
+from m3_kinematics import HOME_Q_RAD, IkConfig, M3Kinematics, N_JOINTS  # noqa: E402
+
+# Quest world (x right, y up, z back) -> arm base (x forward, y left, z up).
+DEFAULT_R_CALIB = [[0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+
+
+def yaw_from_quat_xyzw(q) -> float:
+    """Yaw about world-up (+y) from an (x, y, z, w) quaternion."""
+    x, y, z, w = (float(v) for v in q)
+    return math.atan2(2.0 * (w * y + x * z), 1.0 - 2.0 * (y * y + z * z))
+
+
+def rot_y(angle: float) -> np.ndarray:
+    c, s = math.cos(angle), math.sin(angle)
+    return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
+
+
+@dataclass
+class M3TeleopConfig:
+    r_calib: list = field(default_factory=lambda: [row[:] for row in DEFAULT_R_CALIB])
+    scale: float = 1.0
+    scale_rotation: float = 1.0
+    precision_factor: float = 0.3
+    use_orientation: bool = True
+    pos_reach_limit: float | None = 0.25      # m the target may run ahead of the arm
+    rot_reach_limit: float | None = 0.6       # rad
+    pose_filter_alpha: float = 0.6            # 1.0 = no filtering
+    stale_s: float = 0.25                     # no message for this long -> hold and re-anchor
+    home_ramp_s: float = 2.5
+    # Gripper wire angles (degrees, firmware convention) for open and closed. Unknown for
+    # your gripper until measured, so the gripper is left alone while these are None.
+    gripper_open_wire_deg: float | None = None
+    gripper_closed_wire_deg: float | None = None
+    ik: IkConfig = field(default_factory=IkConfig)
+
+
+@dataclass
+class TickOutput:
+    q_fw_rad: np.ndarray                      # joint targets, firmware convention
+    gripper_wire_deg: float | None
+    gripper_active: bool
+    engaged: bool
+    changed: bool                             # anything worth sending this tick
+    info: dict = field(default_factory=dict)
+
+
+class M3ArmTeleop:
+    def __init__(self, kin: M3Kinematics | None = None, cfg: M3TeleopConfig | None = None,
+                 q_init_fw: np.ndarray | None = None):
+        self.cfg = cfg or M3TeleopConfig()
+        self.kin = kin or M3Kinematics(cfg=self.cfg.ik)
+        self.r_calib = np.asarray(self.cfg.r_calib, float)
+        self.mapper = ClutchPoseMapper(
+            R=self.r_calib.copy(), scale=self.cfg.scale, scale_rotation=self.cfg.scale_rotation,
+            rot_reach_limit=self.cfg.rot_reach_limit, pos_reach_limit=self.cfg.pos_reach_limit)
+        q0 = HOME_Q_RAD if q_init_fw is None else np.asarray(q_init_fw, float)
+        self.q = self.kin.from_firmware(q0)          # sim convention, rad
+        self._lock = threading.Lock()
+        self._msg: dict | None = None
+        self._msg_time = 0.0
+        self._pos_f: np.ndarray | None = None
+        self._quat_f: np.ndarray | None = None
+        self._engaged = False
+        self._precision = False
+        self._home_prev = False
+        self._ramp: tuple[np.ndarray, float] | None = None   # (start q, start time)
+        self._stale = False
+        self._gripper_closure = 0.0
+        self._last_sent_q: np.ndarray | None = None
+        self._last_sent_grip: float | None = None
+        self._pos_goal: np.ndarray | None = None             # legacy position-only goal (m)
+        self.last_info: dict = {}
+
+    # ---- inputs (any thread) ------------------------------------------------------
+    def on_message(self, msg: dict, now: float | None = None) -> None:
+        with self._lock:
+            self._msg = msg
+            self._msg_time = time.monotonic() if now is None else now
+
+    def sync_from_feedback(self, q_fw_rad: np.ndarray, force: bool = False) -> None:
+        """Adopt the arm's real joint angles. Ignored while the operator is driving.
+
+        Adopting them is not a command, so it does not mark the output as changed."""
+        with self._lock:
+            if force or (not self._engaged and self._ramp is None and self._pos_goal is None):
+                self.q = self.kin.from_firmware(q_fw_rad)
+                self._last_sent_q = np.asarray(q_fw_rad, float).copy()
+
+    def request_home(self, now: float | None = None) -> None:
+        """Start the go-home ramp (also used by the legacy 'recenter' message)."""
+        with self._lock:
+            self._ramp = (self.q.copy(), time.monotonic() if now is None else now)
+            self._pos_goal = None
+            self._pos_f = self._quat_f = None
+
+    def set_gripper_closure(self, closure: float) -> None:
+        """Legacy gripper_state path: 0 open .. 1 closed, outside the engage gating."""
+        with self._lock:
+            self._gripper_closure = float(np.clip(closure, 0.0, 1.0))
+
+    def set_position_goal(self, pos_m_armbase: np.ndarray | None) -> None:
+        """Legacy path: drive the tool point to an xyz goal (no orientation)."""
+        with self._lock:
+            self._pos_goal = None if pos_m_armbase is None else np.asarray(pos_m_armbase, float).copy()
+
+    # ---- helpers ----------------------------------------------------------------
+    def tool_pose(self) -> tuple[np.ndarray, np.ndarray]:
+        return self.kin.fk(self.q)
+
+    def _anchor(self, pos: np.ndarray, quat_wxyz: np.ndarray, yaw: float | None) -> None:
+        ee_pos, ee_quat = self.kin.fk(self.q)
+        if yaw is not None:
+            self.mapper.set_R(self.r_calib @ rot_y(-yaw))
+        self.mapper.engage(pos, quat_wxyz, ee_pos, ee_quat, pivot_armbase=None)
+        self._engaged = True
+
+    def _filter(self, pos: np.ndarray, quat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        a = self.cfg.pose_filter_alpha
+        if self._pos_f is None or self._quat_f is None:
+            self._pos_f, self._quat_f = pos.copy(), quat.copy()
+        else:
+            self._pos_f = (1 - a) * self._pos_f + a * pos
+            q_in = quat if float(np.dot(self._quat_f, quat)) >= 0.0 else -quat
+            qf = (1 - a) * self._quat_f + a * q_in
+            self._quat_f = qf / np.linalg.norm(qf)
+        return self._pos_f, self._quat_f
+
+    def _gripper_output(self) -> tuple[float | None, bool]:
+        lo, hi = self.cfg.gripper_open_wire_deg, self.cfg.gripper_closed_wire_deg
+        if lo is None or hi is None:
+            return None, False
+        return lo + self._gripper_closure * (hi - lo), self._gripper_closure > 0.5
+
+    # ---- control tick -----------------------------------------------------------
+    def tick(self, now: float | None = None, dt: float = 0.01) -> TickOutput:
+        now = time.monotonic() if now is None else now
+        dt_scale = max(0.2, min(dt / 0.01, 5.0))
+        with self._lock:
+            msg, msg_time = self._msg, self._msg_time
+            info: dict = {}
+
+            # Go-home ramp owns the joints while it runs.
+            if self._ramp is not None:
+                q0, t0 = self._ramp
+                s = min((now - t0) / self.cfg.home_ramp_s, 1.0)
+                s = s * s * (3 - 2 * s)  # smoothstep
+                self.q = q0 + s * (self.kin.from_firmware(HOME_Q_RAD) - q0)
+                if s >= 1.0:
+                    self._ramp = None
+                    self._engaged = False
+                    self.mapper.disengage()
+                info["ramp"] = s
+                return self._output(info)
+
+            stale = msg is None or (now - msg_time) > self.cfg.stale_s
+            if stale and msg is not None and not self._stale:
+                info["stale"] = True
+            self._stale = stale
+
+            if msg is not None and not stale:
+                engaged_req = bool(msg.get("engaged", False))
+                pos = np.asarray(msg["pos"], float)
+                qx, qy, qz, qw = (float(v) for v in msg["quat"])
+                quat = np.array([qw, qx, qy, qz])
+                vq = msg.get("viewer_quat")
+                yaw = yaw_from_quat_xyzw(vq) if vq is not None else None
+
+                home = bool(msg.get("home", False))
+                if home and not self._home_prev:
+                    self._ramp = (self.q.copy(), now)
+                    self._home_prev = home
+                    self._pos_f = self._quat_f = None
+                    return self._output({"ramp": 0.0})
+                self._home_prev = home
+
+                if engaged_req:
+                    self._pos_goal = None      # pose control supersedes the legacy delta goal
+                    pos_f, quat_f = self._filter(pos, quat)
+                    precision = bool(msg.get("precision", False))
+                    if not self._engaged or (precision != self._precision):
+                        self._precision = precision
+                        k = self.cfg.precision_factor if precision else 1.0
+                        self.mapper.scale = self.cfg.scale * k
+                        self.mapper.scale_rotation = self.cfg.scale_rotation * k
+                        self._anchor(pos_f, quat_f, yaw)
+                    ee_pos, ee_quat = self.kin.fk(self.q)
+                    target = self.mapper.target(pos_f, quat_f, ee_pos, ee_quat)
+                    if target is not None:
+                        t_pos, t_quat = target
+                        res = self.kin.step(self.q, t_pos, t_quat if self.cfg.use_orientation else None,
+                                            dt_scale=dt_scale)
+                        self.q = res.q
+                        info.update(pos_err_mm=res.pos_error_m * 1000, rot_err=res.rot_error_rad,
+                                    sing=res.singularity, at_limit=res.at_limit)
+                    g = msg.get("gripper")
+                    if g is not None:
+                        self._gripper_closure = float(np.clip(g, 0.0, 1.0))
+                else:
+                    if self._engaged:
+                        self.mapper.disengage()
+                        self._engaged = False
+                    self._pos_f = self._quat_f = None   # fresh pose on the next engage
+            else:
+                # Stale or no data: stop following, and re-anchor when data returns.
+                if self._engaged:
+                    self.mapper.disengage()
+                    self._engaged = False
+                self._pos_f = self._quat_f = None
+
+            if not self._engaged and self._pos_goal is not None:
+                res = self.kin.step(self.q, self._pos_goal, None, dt_scale=dt_scale)
+                self.q = res.q
+                info.update(pos_err_mm=res.pos_error_m * 1000, at_limit=res.at_limit)
+
+            return self._output(info)
+
+    def _output(self, info: dict) -> TickOutput:
+        q_fw = self.kin.to_firmware(self.q)
+        grip_deg, grip_active = self._gripper_output()
+        changed = (self._last_sent_q is None
+                   or float(np.max(np.abs(q_fw - self._last_sent_q))) > 2e-4
+                   or self._last_sent_grip != self._gripper_closure)
+        if changed:
+            self._last_sent_q = q_fw.copy()
+            self._last_sent_grip = self._gripper_closure
+        self.last_info = info
+        return TickOutput(q_fw, grip_deg, grip_active, self._engaged, changed, info)

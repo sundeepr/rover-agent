@@ -1,0 +1,137 @@
+"""One RoArm-M3 as the socket server sees it: serial link + VR controller + control thread.
+
+The thread runs the controller at `control_hz` (default 100) and hands the latest joint
+target to the link, which sends it at its own, slower, rate. Everything touching the
+serial port happens in the link's thread.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass
+
+import numpy as np
+
+from m3_kinematics import HOME_Q_RAD
+from m3_link import DEFAULT_ACC_WIRE, DEFAULT_SPD_WIRE, M3SerialLink
+from m3_teleop import M3ArmTeleop, M3TeleopConfig
+
+
+@dataclass
+class M3ArmOptions:
+    control_hz: float = 100.0
+    send_hz: float = 30.0
+    feedback_hz: float = 8.0
+    spd: float = DEFAULT_SPD_WIRE
+    acc: float = DEFAULT_ACC_WIRE
+    resolution: str = "float"          # "float" | "round" | "int"
+    gripper_wire: str = "same"         # "same" | "inverted"; see m3_link.M3SerialLink
+    startup_feedback_timeout_s: float = 3.0
+    resync_after_idle_s: float = 0.5   # adopt real joint angles only after the arm settled
+
+
+class M3Arm:
+    def __init__(self, name: str, ser, teleop_cfg: M3TeleopConfig | None = None,
+                 opts: M3ArmOptions | None = None):
+        self.name = name
+        self.opts = opts or M3ArmOptions()
+        self.teleop_cfg = teleop_cfg or M3TeleopConfig()
+        self.link = M3SerialLink(
+            ser, name=name, send_hz=self.opts.send_hz, feedback_hz=self.opts.feedback_hz,
+            spd=self.opts.spd, acc=self.opts.acc, resolution=self.opts.resolution,
+            gripper_wire=self.opts.gripper_wire)
+        self.teleop: M3ArmTeleop | None = None
+        self.xyz_offset_m = np.zeros(3)     # model frame minus firmware frame
+        self.home_xyz_mm = np.zeros(3)
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._last_change = 0.0
+        self._last_fb_stamp = 0.0
+        self.last_error = ""
+
+    # ---- lifecycle ----------------------------------------------------------------
+    def start(self) -> None:
+        self.link.start()
+        deadline = time.monotonic() + self.opts.startup_feedback_timeout_s
+        fb = None
+        while fb is None and time.monotonic() < deadline:
+            fb = self.link.feedback()
+            time.sleep(0.05)
+        if fb is None:
+            self.link.stop()
+            raise RuntimeError(f"{self.name}: no T:1051 feedback within "
+                               f"{self.opts.startup_feedback_timeout_s}s; is this an M3 on this port?")
+        self.teleop = M3ArmTeleop(cfg=self.teleop_cfg, q_init_fw=fb.q_rad)
+        model_xyz, _ = self.teleop.tool_pose()
+        if fb.xyz_mm is not None:
+            self.xyz_offset_m = model_xyz - fb.xyz_mm / 1000.0
+            self.home_xyz_mm = fb.xyz_mm.copy()
+        else:
+            self.home_xyz_mm = model_xyz * 1000.0
+        self._last_fb_stamp = fb.t_mono
+        self._thread = threading.Thread(target=self._run, name=f"m3-arm-{self.name}", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+        self.link.stop()
+
+    # ---- inputs (from the asyncio thread) --------------------------------------------
+    def on_quest_pose(self, msg: dict) -> None:
+        if self.teleop is not None:
+            self.teleop.on_message(msg)
+
+    def set_xyz_goal_mm(self, xyz_fw_mm) -> None:
+        """Legacy delta path: a position goal in the firmware's x/y/z frame (mm)."""
+        if self.teleop is not None:
+            self.teleop.set_position_goal(np.asarray(xyz_fw_mm, float) / 1000.0 + self.xyz_offset_m)
+
+    def request_home(self) -> None:
+        if self.teleop is not None:
+            self.teleop.request_home()
+
+    def set_gripper_closed(self, closed: bool) -> None:
+        if self.teleop is not None:
+            self.teleop.set_gripper_closure(1.0 if closed else 0.0)
+
+    def status(self) -> dict:
+        fb = self.link.feedback()
+        return {
+            "sent": self.link.stats.commands_sent,
+            "fb_ok": self.link.stats.feedback_ok,
+            "fb_missed": self.link.stats.feedback_missed,
+            "write_ms": round(self.link.stats.write_ms_avg, 1),
+            "fb_age_s": None if fb is None else round(time.monotonic() - fb.t_mono, 2),
+            "engaged": bool(self.teleop and self.teleop._engaged),
+            "last_error": self.link.stats.last_error or self.last_error,
+        }
+
+    # ---- control thread -------------------------------------------------------------
+    def _run(self) -> None:
+        period = 1.0 / self.opts.control_hz
+        last = time.monotonic()
+        next_tick = last
+        while not self._stop.is_set():
+            now = time.monotonic()
+            if now < next_tick:
+                time.sleep(min(next_tick - now, 0.002))
+                continue
+            next_tick = max(next_tick + period, now - period)
+            dt = min(now - last, 0.05)
+            last = now
+            try:
+                out = self.teleop.tick(now, dt)
+                if out.changed:
+                    self.link.set_target(out.q_fw_rad, out.gripper_wire_deg, out.gripper_active)
+                    self._last_change = now
+                elif now - self._last_change > self.opts.resync_after_idle_s:
+                    fb = self.link.feedback()
+                    if fb is not None and fb.t_mono != self._last_fb_stamp:
+                        self._last_fb_stamp = fb.t_mono
+                        self.teleop.sync_from_feedback(fb.q_rad)
+            except Exception as error:   # never let the control thread die silently
+                self.last_error = f"control: {error!r}"
+                time.sleep(0.05)

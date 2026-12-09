@@ -34,6 +34,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from m3_arm import M3Arm, M3ArmOptions
+from m3_teleop import M3TeleopConfig
+
 import serial
 import websockets
 
@@ -169,6 +172,7 @@ class TeleopState:
         self.control_anchor_target = EeTarget(hx, hy, hz, profile.home_t)
         self.control_active = False
         self.gripper_closed = None
+        self.m3: M3Arm | None = None     # joint-level runner that owns the serial port (M3 only)
         self.move_task = None
         self.move_failed = False
         self.move_request_id = None
@@ -387,27 +391,18 @@ def m2_gripper_command(closed: bool, target: EeTarget, profile: ArmProfile) -> s
 
 
 def m3_move_command(target: EeTarget, profile: ArmProfile) -> str:
-    # M3 solves Cartesian IK in firmware (T:1041 direct XYZ). Wrist pitch and roll
-    # are held at fixed values; the gripper rides along as "g".
-    return json.dumps({
-        "T": 1041,
-        "x": round(target.x, 3),
-        "y": round(target.y, 3),
-        "z": round(target.z, 3),
-        "t": round(profile.wrist_pitch, 6),
-        "r": round(profile.wrist_roll, 6),
-        "g": round(target.t, 6),
-    })
+    # The M3 is driven joint-by-joint by m3_arm.M3Arm (IK runs on this server and joint
+    # angles go out as T:122). Nothing should ask the profile for a Cartesian command.
+    raise KinematicsError("M3 is driven by the joint-level runner, not Cartesian commands")
 
 
 def m3_check_target(target: EeTarget) -> None:
-    # No local M3 kinematics yet; the firmware rejects what it cannot reach.
+    # No reach shell is modelled for the M3 here; its IK clamps at the joint limits.
     return None
 
 
 def m3_gripper_command(closed: bool, target: EeTarget, profile: ArmProfile) -> str:
-    grip = profile.gripper_closed if closed else profile.gripper_open
-    return m3_move_command(EeTarget(target.x, target.y, target.z, grip), profile)
+    raise KinematicsError("M3 gripper is driven by the joint-level runner")
 
 
 ARM_PROFILES: dict[str, ArmProfile] = {
@@ -425,11 +420,10 @@ ARM_PROFILES: dict[str, ArmProfile] = {
         reach_mm=(abs(ARM_L2_LENGTH_MM - ARM_L3_LENGTH_MM) / REACH_MARGIN,
                   (ARM_L2_LENGTH_MM + ARM_L3_LENGTH_MM) * REACH_MARGIN),
     ),
-    # UNVERIFIED against M3 hardware. Joint names/limits come from
-    # roarm-imitation-learning/roarm_m3.py; the Cartesian command layout (T:1041
-    # with t/r/g), workspace box and gripper angles are placeholders. Home is taken
-    # from the firmware (T:100 + feedback) because the M3 home xyz is not known here.
-    # Override any field with --arm-config.
+    # UNVERIFIED against M3 hardware. The M3 does not use the Cartesian fields below for
+    # motion: m3_arm.M3Arm runs IK (m3_kinematics) and sends joint angles. Only the
+    # workspace box (used by the legacy teleop_delta path) and home matter here; home is
+    # read from the arm's own feedback at startup. Override fields with --arm-config.
     "m3": ArmProfile(
         name="m3", dof=6,
         home=(0.0, 0.0, 0.0), home_t=0.0,
@@ -775,6 +769,12 @@ def handle_gripper_message(
         return
     if state.gripper_closed == closed:
         return
+    if state.m3 is not None:
+        state.m3.set_gripper_closed(closed)
+        state.gripper_closed = closed
+        state.commands_sent += 1
+        print(f"[gripper] arm={state.arm_name} closed={closed} (m3 runner)")
+        return
 
     command = state.profile.gripper_command(closed, state.target, state.profile)
     try:
@@ -850,6 +850,9 @@ def handle_relative_move(payload: dict, state: TeleopState, ser: serial.Serial, 
         if reply is not None:
             reply({"type": "arm_move_result", "arm": state.arm_name,
                    "request_id": request_id, "status": "rejected", "reason": reason})
+    if state.m3 is not None:
+        reject("relative moves are not supported on the m3 yet")
+        return
     if not isinstance(request_id, str) or not request_id or len(request_id) > 100:
         reject("request_id required")
         return
@@ -958,6 +961,13 @@ def handle_teleop_message(payload: dict, state: TeleopState, ser: serial.Serial)
             current_hand_angle,
         )
         reset_delta_filter(state)
+        if state.m3 is not None:
+            state.m3.request_home()
+            state.target = EeTarget(*(float(v) for v in state.m3.home_xyz_mm), current_hand_angle)
+            state.control_anchor_target = EeTarget(
+                state.target.x, state.target.y, state.target.z, current_hand_angle)
+            state.commands_sent += 1
+            return
         try:
             command = state.profile.move_command(state.target, state.profile)
         except KinematicsError as error:
@@ -1012,6 +1022,14 @@ def handle_teleop_message(payload: dict, state: TeleopState, ser: serial.Serial)
     new_target = limit_step(new_target, previous_target, MAX_STEP_MM)
 
     if same_target(previous_target, new_target):
+        return
+
+    if state.m3 is not None:
+        state.m3.set_xyz_goal_mm((new_target.x, new_target.y, new_target.z))
+        state.commands_sent += 1
+        state.target = new_target
+        append_history(state)
+        render_dashboard(state)
         return
 
     try:
@@ -1070,6 +1088,11 @@ def relay_command(
         handle_gripper_message(payload, state, ser)
     elif payload_type == "teleop_delta":
         handle_teleop_message(payload, state, ser)
+    elif payload_type == "quest_pose":
+        if state.m3 is None:
+            print(f"[!] quest_pose needs an m3 arm; {arm_name!r} is {state.profile.name}")
+        else:
+            state.m3.on_quest_pose(payload)
     else:
         print(f"[!] unsupported payload type from {addr}: {payload_type!r}")
 
@@ -1209,6 +1232,21 @@ async def rover_watchdog(
                 print(f"[!] rover serial refresh failed: {error}")
 
 
+def initialize_m3_arm(name: str, ser: serial.Serial, profile: ArmProfile,
+                      teleop_cfg: M3TeleopConfig, opts: M3ArmOptions) -> TeleopState:
+    """Start the joint-level runner; it takes over the serial port from here on."""
+    arm = M3Arm(name, ser, teleop_cfg, opts)
+    arm.start()
+    hx, hy, hz = (float(v) for v in arm.home_xyz_mm)
+    profile = dataclasses.replace(profile, home=(hx, hy, hz))
+    state = TeleopState(name, profile)
+    state.m3 = arm
+    state.gripper_closed = False
+    print(f"[init] {name} m3 ready: start pose xyz=({hx:.0f}, {hy:.0f}, {hz:.0f}) mm, "
+          f"send {opts.send_hz:.0f} Hz, feedback {opts.feedback_hz:.0f} Hz, angles={opts.resolution}")
+    return state
+
+
 def initialize_arm(name: str, ser: serial.Serial, profile: ArmProfile) -> TeleopState:
     if profile.home_from_firmware:
         return initialize_arm_from_firmware_home(name, ser, profile)
@@ -1298,6 +1336,21 @@ def main():
                         help="arm model for both arms unless overridden below")
     parser.add_argument("--right-arm-model", choices=sorted(ARM_PROFILES), default=None)
     parser.add_argument("--left-arm-model", choices=sorted(ARM_PROFILES), default=None)
+    g = parser.add_argument_group("RoArm-M3 VR teleop (used with --arm-model m3 / --*-arm-model m3)")
+    g.add_argument("--m3-send-hz", type=float, default=30.0, help="joint command rate to the arm")
+    g.add_argument("--m3-feedback-hz", type=float, default=8.0, help="T:105 poll rate (0 = off)")
+    g.add_argument("--m3-spd", type=float, default=None, help="wire speed (default = SDK 500)")
+    g.add_argument("--m3-acc", type=float, default=None, help="wire acceleration (default = SDK 50)")
+    g.add_argument("--m3-angle-format", choices=["float", "round", "int"], default="float",
+                   help="how joint degrees are written; 'int' is the proven 1-degree path")
+    g.add_argument("--m3-gripper-wire", choices=["same", "inverted"], default="same",
+                   help="gripper feedback vs command convention; find it with m3_link_test.py")
+    g.add_argument("--m3-scale", type=float, default=1.0, help="hand-to-arm motion gain")
+    g.add_argument("--m3-precision", type=float, default=0.3, help="gain multiplier while precision is held")
+    g.add_argument("--m3-no-orientation", action="store_true", help="position only, ignore controller rotation")
+    g.add_argument("--m3-gripper-open-deg", type=float, default=None,
+                   help="firmware gripper angle when open (gripper is left alone until both are set)")
+    g.add_argument("--m3-gripper-closed-deg", type=float, default=None)
     parser.add_argument("--arm-config", type=str, default=None,
                         help="JSON file of per-model profile overrides, e.g. {\"m3\": {\"min_radial\": 60}}")
     parser.add_argument(
@@ -1359,7 +1412,22 @@ def main():
             if not profile.verified:
                 print(f"[!] {name}: profile {model} is UNVERIFIED against hardware; "
                       "check its limits and command layout before driving the arm")
-            states[name] = initialize_arm(name, ser, profile)
+            if profile.name == "m3":
+                from m3_link import DEFAULT_ACC_WIRE, DEFAULT_SPD_WIRE
+                states[name] = initialize_m3_arm(
+                    name, ser, profile,
+                    M3TeleopConfig(
+                        scale=args.m3_scale, precision_factor=args.m3_precision,
+                        use_orientation=not args.m3_no_orientation,
+                        gripper_open_wire_deg=args.m3_gripper_open_deg,
+                        gripper_closed_wire_deg=args.m3_gripper_closed_deg),
+                    M3ArmOptions(
+                        send_hz=args.m3_send_hz, feedback_hz=args.m3_feedback_hz,
+                        spd=args.m3_spd if args.m3_spd is not None else DEFAULT_SPD_WIRE,
+                        acc=args.m3_acc if args.m3_acc is not None else DEFAULT_ACC_WIRE,
+                        resolution=args.m3_angle_format, gripper_wire=args.m3_gripper_wire))
+            else:
+                states[name] = initialize_arm(name, ser, profile)
         except Exception as error:
             print(f"[!] {name} arm initialization failed: {error}")
             try:
@@ -1409,6 +1477,9 @@ def main():
     finally:
         if rover_context is not None:
             rover_context.__exit__(None, None, None)
+        for state in states.values():
+            if state.m3 is not None:
+                state.m3.stop()
         for ser in serial_ports.values():
             ser.close()
         if COMMAND_LOG_FILE is not None:
