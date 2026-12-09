@@ -113,6 +113,10 @@ class M3Arm:
         if self.teleop is not None:
             self.teleop.set_gripper_closure(1.0 if closed else 0.0)
 
+    @property
+    def at_edge(self) -> bool:
+        return bool(self.teleop and self.teleop.at_edge)
+
     def status(self) -> dict:
         fb = self.link.feedback()
         return {
@@ -122,6 +126,7 @@ class M3Arm:
             "write_ms": round(self.link.stats.write_ms_avg, 1),
             "fb_age_s": None if fb is None else round(time.monotonic() - fb.t_mono, 2),
             "engaged": bool(self.teleop and self.teleop._engaged),
+            "edge": bool(self.teleop and self.teleop.at_edge),
             "last_error": self.link.stats.last_error or self.last_error,
         }
 
@@ -139,6 +144,9 @@ class M3Arm:
             dt = min(now - last, 0.05)
             last = now
             try:
+                fb_now = self.link.feedback()
+                if fb_now is not None:
+                    self.teleop.set_measured(fb_now.q_rad, fb_now.t_mono)
                 out = self.teleop.tick(now, dt)
                 if out.changed:
                     self.link.set_target(out.q_fw_rad, out.gripper_wire_deg, out.gripper_active)

@@ -1097,6 +1097,23 @@ def relay_command(
         print(f"[!] unsupported payload type from {addr}: {payload_type!r}")
 
 
+async def push_arm_status(writer: asyncio.StreamWriter, states: dict[str, TeleopState]) -> None:
+    """Tell the headset when an arm is at the edge of its workspace (it buzzes that controller)."""
+    last: dict[str, bool] = {}
+    last_sent = 0.0
+    while True:
+        await asyncio.sleep(0.03)
+        now = time.monotonic()
+        for name, st in states.items():
+            if st.m3 is None:
+                continue
+            edge = bool(st.m3.at_edge)
+            if edge != last.get(name, False) or (edge and now - last_sent > 1.0):
+                writer.write((json.dumps({"type": "arm_status", "arm": name, "edge": edge}) + "\n").encode())
+                last[name] = edge
+                last_sent = now
+
+
 async def handle_raw_client(
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
@@ -1106,6 +1123,7 @@ async def handle_raw_client(
         rover_state: RoverDriveState) -> None:
     addr = writer.get_extra_info("peername")
     print(f"[+] new connection from {addr}")
+    status_task = asyncio.create_task(push_arm_status(writer, states))
     try:
         while True:
             line = await reader.readline()
@@ -1123,6 +1141,7 @@ async def handle_raw_client(
     except (ConnectionResetError, asyncio.IncompleteReadError):
         pass
     finally:
+        status_task.cancel()
         for state in states.values():
             cancel_relative_move(state)
         if rover_state.active or rover_state.spray_active or rover_state.aux_pct != 0:
@@ -1348,6 +1367,9 @@ def main():
     g.add_argument("--m3-scale", type=float, default=1.0, help="hand-to-arm motion gain")
     g.add_argument("--m3-precision", type=float, default=0.3, help="gain multiplier while precision is held")
     g.add_argument("--m3-no-orientation", action="store_true", help="position only, ignore controller rotation")
+    g.add_argument("--m3-link-limit", type=float, default=0.06,
+                   help="how far (m) your hand may run ahead of the arm before the clutch slips. "
+                        "Smaller = the arm stops sooner when you stop, but fast flicks lose travel")
     g.add_argument("--m3-stage", type=int, choices=[1, 2, 3, 4, 5], default=1,
                    help="learning stage: 1 position only, slow; 2 position only; 3 + wrist pitch; "
                         "4 + wrist roll; 5 full orientation tracking")
@@ -1422,6 +1444,7 @@ def main():
                     M3TeleopConfig(
                         scale=args.m3_scale, precision_factor=args.m3_precision,
                         use_orientation=not args.m3_no_orientation, stage=args.m3_stage,
+                        pos_reach_limit=args.m3_link_limit,
                         gripper_open_wire_deg=args.m3_gripper_open_deg,
                         gripper_closed_wire_deg=args.m3_gripper_closed_deg),
                     M3ArmOptions(

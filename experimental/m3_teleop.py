@@ -73,9 +73,16 @@ class M3TeleopConfig:
     #   4  + wrist roll follows your hand's roll about the tool axis
     #   5  full orientation tracking (everything the hand does, incl. unreachable parts)
     stage: int = 4
+    # "At the edge of the workspace": the target is out of reach (position error that the arm
+    # is not closing) for edge_on_ticks in a row; cleared after edge_off_ticks of normal motion.
+    edge_err_m: float = 0.010
+    edge_stall_rad: float = 0.0015     # joint motion per 10 ms tick below which the arm is "stalled"
+    edge_on_ticks: int = 5
+    edge_off_ticks: int = 8
     stage1_scale: float = 0.5
-    pos_reach_limit: float | None = 0.25      # m the target may run ahead of the arm
-    rot_reach_limit: float | None = 0.6       # rad
+    pos_reach_limit: float | None = 0.06      # m the target may run ahead of the ARM'S MEASURED position
+    rot_reach_limit: float | None = 0.4       # rad
+    measured_max_age_s: float = 0.3           # older feedback than this is ignored
     pose_filter_alpha: float = 0.6            # 1.0 = no filtering
     stale_s: float = 0.25                     # no message for this long -> hold and re-anchor
     home_ramp_s: float = 2.5
@@ -116,6 +123,10 @@ class M3ArmTeleop:
         self._precision = False
         self._q_lock = np.array([1.0, 0.0, 0.0, 0.0])    # wrist orientation captured at engage
         self._base0 = 0.0                                 # base angle at engage
+        self._edge = False
+        self._edge_count = 0
+        self._q_meas: np.ndarray | None = None            # measured joints, sim convention
+        self._q_meas_time = 0.0
         self._home_prev = False
         self._ramp: tuple[np.ndarray, float] | None = None   # (start q, start time)
         self._stale = False
@@ -139,6 +150,13 @@ class M3ArmTeleop:
             if force or (not self._engaged and self._ramp is None and self._pos_goal is None):
                 self.q = self.kin.from_firmware(q_fw_rad)
                 self._last_sent_q = np.asarray(q_fw_rad, float).copy()
+
+    def set_measured(self, q_fw_rad: np.ndarray, t_mono: float) -> None:
+        """Latest joint feedback from the real arm. The reach limit is measured against where the
+        arm actually is, so the target can only run a short way ahead of it (a tight link)."""
+        q = self.kin.from_firmware(np.asarray(q_fw_rad, float))
+        with self._lock:
+            self._q_meas, self._q_meas_time = q, t_mono
 
     def request_home(self, now: float | None = None) -> None:
         """Start the go-home ramp (also used by the legacy 'recenter' message)."""
@@ -169,6 +187,20 @@ class M3ArmTeleop:
         self._q_lock = ee_quat.copy()
         self._base0 = float(self.q[0])
         self._engaged = True
+
+    @property
+    def at_edge(self) -> bool:
+        return self._edge
+
+    def _update_edge(self, res, q_before: np.ndarray, dt_scale: float) -> None:
+        stalled = float(np.linalg.norm(res.q - q_before)) < self.cfg.edge_stall_rad * dt_scale
+        blocked = res.pos_error_m > self.cfg.edge_err_m and (stalled or res.at_limit)
+        if blocked == self._edge:
+            self._edge_count = 0
+            return
+        self._edge_count += 1
+        if self._edge_count >= (self.cfg.edge_off_ticks if self._edge else self.cfg.edge_on_ticks):
+            self._edge, self._edge_count = blocked, 0
 
     def _staged_orientation(self, t_quat: np.ndarray) -> np.ndarray | None:
         """Orientation target for the current learning stage.
@@ -268,13 +300,17 @@ class M3ArmTeleop:
                         self.mapper.scale = self.cfg.scale * k
                         self.mapper.scale_rotation = self.cfg.scale_rotation * k
                         self._anchor(pos_f, quat_f, yaw)
-                    ee_pos, ee_quat = self.kin.fk(self.q)
+                    fresh = (self._q_meas is not None
+                             and now - self._q_meas_time < self.cfg.measured_max_age_s)
+                    ee_pos, ee_quat = self.kin.fk(self._q_meas if fresh else self.q)
                     target = self.mapper.target(pos_f, quat_f, ee_pos, ee_quat)
                     if target is not None:
                         t_pos, t_quat = target
                         goal_quat = self._staged_orientation(t_quat) if self.cfg.use_orientation else None
+                        q_before = self.q
                         res = self.kin.step(self.q, t_pos, goal_quat, dt_scale=dt_scale)
                         self.q = res.q
+                        self._update_edge(res, q_before, dt_scale)
                         info.update(pos_err_mm=res.pos_error_m * 1000, rot_err=res.rot_error_rad,
                                     sing=res.singularity, at_limit=res.at_limit)
                     g = msg.get("gripper")
@@ -284,9 +320,11 @@ class M3ArmTeleop:
                     if self._engaged:
                         self.mapper.disengage()
                         self._engaged = False
+                    self._edge, self._edge_count = False, 0
                     self._pos_f = self._quat_f = None   # fresh pose on the next engage
             else:
                 # Stale or no data: stop following, and re-anchor when data returns.
+                self._edge, self._edge_count = False, 0
                 if self._engaged:
                     self.mapper.disengage()
                     self._engaged = False
