@@ -75,6 +75,18 @@ class Port:
                 time.sleep(0.0005)
         return None, timeout * 1000.0
 
+    def need_feedback(self, tries: int = 4):
+        """Like feedback(), but retries and raises instead of returning None."""
+        for _ in range(tries):
+            fb, _ = self.feedback()
+            if fb is not None:
+                return fb
+        raise LinkLost(f"no T:1051 feedback after {tries} requests")
+
+
+class LinkLost(RuntimeError):
+    pass
+
 
 def pct(values, p):
     values = sorted(values)
@@ -104,7 +116,7 @@ def step_link(port: Port, n: int) -> bool:
 
 def step_pose(port: Port, kin: M3Kinematics):
     print("\n[2] Pose: joints vs model")
-    fb, _ = port.feedback()
+    fb = port.need_feedback()
     q = fb.q_rad
     print("    joints (deg): " + "  ".join(f"{math.degrees(v):7.2f}" for v in q)
           + f"   gripper g={math.degrees(fb.gripper_rad):.1f} deg")
@@ -126,7 +138,7 @@ def step_gripper(port: Port, fb0):
     g0 = math.degrees(fb0.gripper_rad)
     port.send(hold_command(fb0, g0))
     time.sleep(0.8)
-    fb1, _ = port.feedback()
+    fb1 = port.need_feedback()
     g1 = math.degrees(fb1.gripper_rad)
     moved = abs(g1 - g0) > 5.0
     print(f"    gripper before {g0:.1f} deg, after {g1:.1f} deg  ->  "
@@ -135,7 +147,7 @@ def step_gripper(port: Port, fb0):
     if moved:   # put it back with the opposite convention
         port.send(hold_command(fb1, 180.0 - g0))
         time.sleep(0.8)
-    return fb1 if not moved else port.feedback()[0]
+    return fb1 if not moved else port.need_feedback()
 
 
 def step_float(port: Port, fb0, gripper_h: float):
@@ -144,7 +156,7 @@ def step_float(port: Port, fb0, gripper_h: float):
     q_up = q.copy(); q_up[4] += 0.6
     port.send(encode_t122(q_up, gripper_h, DEFAULT_SPD_WIRE, DEFAULT_ACC_WIRE, "float"))
     time.sleep(0.8)
-    fb, _ = port.feedback()
+    fb = port.need_feedback()
     moved = math.degrees(fb.q_rad[4]) - q[4]
     port.send(encode_t122(q, gripper_h, DEFAULT_SPD_WIRE, DEFAULT_ACC_WIRE, "float"))
     time.sleep(0.8)
@@ -259,13 +271,16 @@ def main() -> None:
             g = math.degrees(fb.gripper_rad)
             h = 180.0 - g if args.gripper_wire == "inverted" else g
             step_float(port, fb, h)
-            fb, _ = port.feedback()
+            fb = port.need_feedback()
             best = step_rates(port, fb, h, args.rates, args.seconds)
             print("\nSummary: suggested server flags: "
                   f"--m3-send-hz {max(10, int(best * 0.8)) if best else 10} --m3-feedback-hz 8"
                   f"   (gripper: --m3-gripper-wire {args.gripper_wire})")
         if args.pose_fit:
             step_pose_fit(port, kin, args.pose_fit_seconds)
+    except LinkLost as error:
+        print(f"\nLink lost: {error}. The arm keeps its last commanded pose.")
+        print("Check the cable and power, and that the socket server is not running on this port.")
     except KeyboardInterrupt:
         print("\nInterrupted; the arm keeps its last commanded pose.")
     finally:
