@@ -1110,6 +1110,8 @@ async def push_arm_status(writer: asyncio.StreamWriter, states: dict[str, Teleop
             edge = bool(st.m3.at_edge)
             if edge != last.get(name, False) or (edge and now - last_sent > 1.0):
                 writer.write((json.dumps({"type": "arm_status", "arm": name, "edge": edge}) + "\n").encode())
+                if edge != last.get(name, False):
+                    print(f"[edge] {name} {'ON ' if edge else 'off'} {st.m3.edge_debug}")
                 last[name] = edge
                 last_sent = now
 

@@ -114,6 +114,10 @@ class M3Arm:
             self.teleop.set_gripper_closure(1.0 if closed else 0.0)
 
     @property
+    def edge_debug(self) -> dict:
+        return dict(self.teleop.edge_debug) if self.teleop else {}
+
+    @property
     def at_edge(self) -> bool:
         return bool(self.teleop and self.teleop.at_edge)
 

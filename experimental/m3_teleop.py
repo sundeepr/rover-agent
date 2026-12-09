@@ -79,6 +79,11 @@ class M3TeleopConfig:
     edge_stall_rad: float = 0.0015     # joint motion per 10 ms tick below which the arm is "stalled"
     edge_on_ticks: int = 5
     edge_off_ticks: int = 8
+    # Physical block: the arm's measured tool is this far behind where it was told to go while it
+    # is (nearly) not moving -> it hit something the model does not know about (joint limit, table).
+    block_lead_m: float = 0.020
+    block_speed_rad_s: float = 0.15
+    block_on_ticks: int = 25
     stage1_scale: float = 0.5
     pos_reach_limit: float | None = 0.06      # m the target may run ahead of the ARM'S MEASURED position
     rot_reach_limit: float | None = 0.4       # rad
@@ -127,6 +132,9 @@ class M3ArmTeleop:
         self._edge_count = 0
         self._q_meas: np.ndarray | None = None            # measured joints, sim convention
         self._q_meas_time = 0.0
+        self._meas_speed = 0.0                            # rad/s between the last two samples
+        self._block_count = 0
+        self.edge_debug: dict = {}
         self._home_prev = False
         self._ramp: tuple[np.ndarray, float] | None = None   # (start q, start time)
         self._stale = False
@@ -156,6 +164,8 @@ class M3ArmTeleop:
         arm actually is, so the target can only run a short way ahead of it (a tight link)."""
         q = self.kin.from_firmware(np.asarray(q_fw_rad, float))
         with self._lock:
+            if self._q_meas is not None and t_mono > self._q_meas_time:
+                self._meas_speed = float(np.linalg.norm(q - self._q_meas)) / (t_mono - self._q_meas_time)
             self._q_meas, self._q_meas_time = q, t_mono
 
     def request_home(self, now: float | None = None) -> None:
@@ -192,9 +202,24 @@ class M3ArmTeleop:
     def at_edge(self) -> bool:
         return self._edge
 
-    def _update_edge(self, res, q_before: np.ndarray, dt_scale: float) -> None:
+    def _update_edge(self, res, q_before: np.ndarray, dt_scale: float, now: float) -> None:
         stalled = float(np.linalg.norm(res.q - q_before)) < self.cfg.edge_stall_rad * dt_scale
         blocked = res.pos_error_m > self.cfg.edge_err_m and (stalled or res.at_limit)
+        # Physical block, from feedback: commanded tool far ahead of the measured tool, not moving.
+        lead = 0.0
+        if self._q_meas is not None and now - self._q_meas_time < self.cfg.measured_max_age_s:
+            lead = float(np.linalg.norm(self.kin.fk(res.q)[0] - self.kin.fk(self._q_meas)[0]))
+            if lead > self.cfg.block_lead_m and self._meas_speed < self.cfg.block_speed_rad_s:
+                self._block_count += 1
+            else:
+                self._block_count = 0
+        else:
+            self._block_count = 0
+        physical = self._block_count >= self.cfg.block_on_ticks
+        self.edge_debug = {"err_mm": round(res.pos_error_m * 1000, 1), "stalled": stalled,
+                           "at_limit": res.at_limit, "lead_mm": round(lead * 1000, 1),
+                           "meas_rad_s": round(self._meas_speed, 3), "physical": physical}
+        blocked = blocked or physical
         if blocked == self._edge:
             self._edge_count = 0
             return
@@ -310,7 +335,7 @@ class M3ArmTeleop:
                         q_before = self.q
                         res = self.kin.step(self.q, t_pos, goal_quat, dt_scale=dt_scale)
                         self.q = res.q
-                        self._update_edge(res, q_before, dt_scale)
+                        self._update_edge(res, q_before, dt_scale, now)
                         info.update(pos_err_mm=res.pos_error_m * 1000, rot_err=res.rot_error_rad,
                                     sing=res.singularity, at_limit=res.at_limit)
                     g = msg.get("gripper")
