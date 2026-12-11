@@ -35,3 +35,6 @@ Thumbs.db
 
 # Local rover tuning (machine-specific, not committed)
 rover_geometry.json
+
+# teleop session recordings
+experimental/teleop_logs/

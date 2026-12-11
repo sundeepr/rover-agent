@@ -1,0 +1,268 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>RoArm teleop replay</title>
+<style>
+  :root { --bg:#14171c; --card:#1c2128; --line:#2d333b; --txt:#d5dbe3; --dim:#8b95a3;
+          --hand:#f5a623; --tgt:#d66bff; --cmd:#4cc9f0; --meas:#7be07b; --sent:#9aa7ff; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--txt); font:13px/1.4 -apple-system,Segoe UI,sans-serif; }
+  #bar { position:sticky; top:0; z-index:5; background:#0f1216; border-bottom:1px solid var(--line);
+         padding:8px 12px; display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+  #bar select, #bar button { background:var(--card); color:var(--txt); border:1px solid var(--line);
+         border-radius:5px; padding:4px 9px; font:inherit; cursor:pointer; }
+  #slider { flex:1 1 380px; min-width:240px; }
+  #tl { position:relative; flex:1 1 100%; height:10px; }
+  #tl div { position:absolute; top:0; height:10px; background:#2f6f4f; opacity:.7; border-radius:2px; }
+  .grid { display:grid; grid-template-columns:repeat(3, minmax(0,1fr)); gap:10px; padding:10px 12px; }
+  .grid.plots { grid-template-columns:repeat(4, minmax(0,1fr)); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:8px 10px; }
+  .card h3 { margin:0 0 4px; font-size:12px; font-weight:600; color:var(--dim); text-transform:uppercase; letter-spacing:.04em; }
+  canvas { width:100%; height:250px; display:block; }
+  .plots canvas { height:170px; }
+  #gaps { display:flex; flex-wrap:wrap; gap:6px 18px; padding:2px 12px 0; font-variant-numeric:tabular-nums; }
+  #gaps b { color:var(--dim); font-weight:500; }
+  .legend span { margin-right:12px; white-space:nowrap; }
+  .legend i { display:inline-block; width:14px; height:3px; vertical-align:middle; margin-right:4px; }
+  .note { color:var(--dim); font-size:12px; padding:0 12px 14px; }
+</style></head><body>
+<div id="bar">
+  <b>RoArm teleop replay</b>
+  <label>arm <select id="armSel"></select></label>
+  <label>segment <select id="segSel"></select></label>
+  <button id="play">▶ play</button>
+  <label>speed <select id="speed"><option>0.1</option><option>0.25</option><option selected>0.5</option><option>1</option><option>2</option></select>×</label>
+  <label>trail <select id="trail"><option value="1">1 s</option><option value="3" selected>3 s</option><option value="10">10 s</option><option value="0">all</option></select></label>
+  <input id="slider" type="range" min="0" max="1000" value="0">
+  <span id="clock" style="font-variant-numeric:tabular-nums"></span>
+  <div id="tl"></div>
+</div>
+<div id="gaps"></div>
+<div class="legend" style="padding:6px 12px 0">
+  <span><i style="background:var(--hand)"></i>your hand, mapped into arm coordinates (no clamp)</span>
+  <span><i style="background:var(--tgt)"></i>target after the mapper (reach-limit clamp)</span>
+  <span><i style="background:var(--cmd)"></i>commanded tool (solid arm)</span>
+  <span><i style="background:var(--meas)"></i>measured tool (dashed arm)</span>
+  <span><i style="background:var(--sent)"></i>angles sent on the wire</span>
+</div>
+<div class="grid">
+  <div class="card"><h3>Your hand — front (Quest frame, cm from engage)</h3><canvas id="hf"></canvas></div>
+  <div class="card"><h3>Your hand — top (forward is up)</h3><canvas id="ht"></canvas></div>
+  <div class="card"><h3>Controller rotation (front | top)</h3><canvas id="hr"></canvas></div>
+  <div class="card"><h3>Arm — top (forward is up, arm's left is screen left)</h3><canvas id="at"></canvas></div>
+  <div class="card"><h3>Arm — side (forward is right)</h3><canvas id="as"></canvas></div>
+  <div class="card"><h3>Arm — front (seen from behind the arm)</h3><canvas id="af"></canvas></div>
+</div>
+<div class="grid plots" id="plots"></div>
+<div class="note">Everything is on the server's clock. Gaps: <b>clamp</b> = your hand's mapped position minus the target (distance thrown away by the reach limit);
+<b>IK</b> = target minus commanded tool; <b>arm</b> = commanded minus measured tool (how far the real arm trails the command).
+Feedback times are when the reply arrived at the server, so the arm's true sample is up to one round trip earlier.</div>
+<script>
+const D = __DATA__;
+const $ = id => document.getElementById(id);
+const COL = {hand:'#f5a623', tgt:'#d66bff', cmd:'#4cc9f0', meas:'#7be07b', sent:'#9aa7ff', dim:'#8b95a3', grid:'#2d333b'};
+const dpr = window.devicePixelRatio || 1;
+let armName, A, T, segs = [], win = [0, 1], cur = 0, playing = false, lastFrame = 0;
+let handD = [], rotE = [], quatNow = null;
+
+// ---------- small helpers
+const bs = (arr, t) => { let lo = 0, hi = arr.length - 1; while (lo < hi) { const m = (lo + hi + 1) >> 1; if (arr[m] <= t) lo = m; else hi = m - 1; } return lo; };
+const qmul = (a, b) => [a[0]*b[0]-a[1]*b[1]-a[2]*b[2]-a[3]*b[3], a[0]*b[1]+a[1]*b[0]+a[2]*b[3]-a[3]*b[2], a[0]*b[2]-a[1]*b[3]+a[2]*b[0]+a[3]*b[1], a[0]*b[3]+a[1]*b[2]-a[2]*b[1]+a[3]*b[0]];
+const qconj = a => [a[0], -a[1], -a[2], -a[3]];
+const qmat = q => { const [w,x,y,z] = q; return [[1-2*(y*y+z*z), 2*(x*y-z*w), 2*(x*z+y*w)], [2*(x*y+z*w), 1-2*(x*x+z*z), 2*(y*z-x*w)], [2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y)]]; };
+const eulerYXZ = R => ({ yaw: Math.atan2(R[0][2], R[2][2]) * 57.2958, pitch: -Math.asin(Math.max(-1, Math.min(1, R[1][2]))) * 57.2958, roll: Math.atan2(R[1][0], R[1][1]) * 57.2958 });
+const dist = (a, b) => (a && b) ? Math.hypot(a[0]-b[0], a[1]-b[1], a[2]-b[2]) * 1000 : null;
+const fmt = (v, d = 0) => v == null ? '–' : v.toFixed(d);
+
+function prep(c) {
+  const w = c.clientWidth, h = c.clientHeight;
+  if (c.width !== Math.round(w*dpr) || c.height !== Math.round(h*dpr)) { c.width = Math.round(w*dpr); c.height = Math.round(h*dpr); }
+  const g = c.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
+  return {g, w, h};
+}
+
+// ---------- data for the selected arm
+function setArm(name) {
+  armName = name; A = D.arms[name]; T = A.ticks;
+  // hand delta (Quest frame, cm) and rotation relative to engage, per tick
+  const eng = {}; A.engage.forEach(e => eng[e.seg] = e);
+  handD = []; rotE = [];
+  for (let i = 0; i < T.t.length; i++) {
+    const e = eng[T.seg[i]]; if (!e) { handD.push([0,0,0]); rotE.push({yaw:0,pitch:0,roll:0}); continue; }
+    handD.push(T.hand[i].map((v, k) => (v - e.ctrl_pos[k]) * 100));
+    rotE.push(eulerYXZ(qmat(qmul(T.hq[i], qconj(e.ctrl_quat)))));
+  }
+  segs = A.engage.map(e => { const r = A.release.find(x => x.seg === e.seg); const t1 = r ? r.t : T.t[T.t.length-1];
+    return {seg: e.seg, t0: e.t, t1, scale: e.scale, stage: e.stage, precision: e.precision}; });
+  const sel = $('segSel'); sel.innerHTML = '<option value="0">all engaged</option>' +
+    segs.map(s => `<option value="${s.seg}">#${s.seg}  ${s.t0.toFixed(1)}–${s.t1.toFixed(1)} s  (×${s.scale}${s.precision ? ', slow' : ''})</option>`).join('');
+  setSeg(0);
+}
+function setSeg(seg) {
+  const list = seg == 0 ? segs : segs.filter(s => s.seg == seg);
+  win = list.length ? [Math.max(0, list[0].t0 - 0.3), list[list.length-1].t1 + 0.3] : [T.t[0], T.t[T.t.length-1]];
+  const tl = $('tl'); tl.innerHTML = '';
+  segs.forEach(s => { const d = document.createElement('div'); d.style.left = ((s.t0-win[0])/(win[1]-win[0])*100)+'%';
+    d.style.width = Math.max(0.2, (s.t1-s.t0)/(win[1]-win[0])*100)+'%'; tl.appendChild(d); });
+  cur = win[0]; $('slider').value = 0; buildPlots(); render();
+}
+const tickIdx = t => bs(T.t, t);
+
+// ---------- projections
+const PROJ = {
+  top:   p => [-p[1], p[0]],      // arm frame: x forward, y left, z up
+  side:  p => [p[0], p[2]],
+  front: p => [-p[1], p[2]],
+  hf:    p => [p[0], p[1]],       // Quest frame (cm): x right, y up, z back
+  ht:    p => [p[0], -p[2]],
+};
+function fitBounds(pts2, w, h, pad = 26) {
+  let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
+  pts2.forEach(p => { x0 = Math.min(x0, p[0]); x1 = Math.max(x1, p[0]); y0 = Math.min(y0, p[1]); y1 = Math.max(y1, p[1]); });
+  if (!isFinite(x0)) { x0 = y0 = -1; x1 = y1 = 1; }
+  const bw = Math.max(x1 - x0, 1e-6), bh = Math.max(y1 - y0, 1e-6);
+  const s = Math.min((w - 2*pad) / bw, (h - 2*pad) / bh);
+  const ox = pad + ((w - 2*pad) - bw * s) / 2, oy = h - pad - ((h - 2*pad) - bh * s) / 2;
+  return {s, to: p => [ox + (p[0] - x0) * s, oy - (p[1] - y0) * s], x0, y0, x1, y1};
+}
+function gridLines(g, fit, w, h, step, unit) {
+  g.strokeStyle = COL.grid; g.fillStyle = COL.dim; g.lineWidth = 1; g.font = '10px sans-serif';
+  const sx = Math.ceil(fit.x0 / step) * step;
+  for (let x = sx; x <= fit.x1 + 1e-9; x += step) { const p = fit.to([x, fit.y0]); g.beginPath(); g.moveTo(p[0], 8); g.lineTo(p[0], h - 8); g.stroke(); g.fillText((x*unit).toFixed(unit < 10 ? 1 : 0), p[0] + 2, h - 10); }
+  const sy = Math.ceil(fit.y0 / step) * step;
+  for (let y = sy; y <= fit.y1 + 1e-9; y += step) { const p = fit.to([fit.x0, y]); g.beginPath(); g.moveTo(8, p[1]); g.lineTo(w - 8, p[1]); g.stroke(); g.fillText((y*unit).toFixed(unit < 10 ? 1 : 0), 10, p[1] - 2); }
+}
+const niceStep = (span, target = 5) => { const raw = span / target, p = Math.pow(10, Math.floor(Math.log10(raw))), m = raw / p; return (m < 1.5 ? 1 : m < 3.5 ? 2 : m < 7.5 ? 5 : 10) * p; };
+
+function trailRange(i) {
+  const secs = +$('trail').value;
+  const i0 = tickIdx(win[0]), i1 = tickIdx(win[1]);
+  return {i0, i1, a: secs ? Math.max(i0, tickIdx(T.t[i] - secs)) : i0};
+}
+
+function path(g, fit, proj, pts, a, b, color, width, alpha, ptsFilter) {
+  g.strokeStyle = color; g.lineWidth = width; g.globalAlpha = alpha; g.beginPath(); let open = false;
+  for (let i = a; i <= b; i++) { const p = pts[i]; if (!p || T.seg[i] === 0) { open = false; continue; }
+    if (i > a && T.seg[i] !== T.seg[i-1]) open = false;
+    const q = fit.to(proj(p)); if (!open) { g.moveTo(q[0], q[1]); open = true; } else g.lineTo(q[0], q[1]); }
+  g.stroke(); g.globalAlpha = 1;
+}
+function dot(g, p, color, r = 5) { g.fillStyle = color; g.beginPath(); g.arc(p[0], p[1], r, 0, 7); g.fill(); }
+
+function drawArmView(id, proj) {
+  const {g, w, h} = prep($(id)); const i = tickIdx(cur); const r = trailRange(i);
+  const pts = [];
+  for (let k = r.i0; k <= r.i1; k++) { [T.hmap[k], T.tgt[k], T.cmd[k], T.meas[k]].forEach(p => p && pts.push(proj(p)));
+    const c = T.chc[k]; for (let m = 0; m < 6; m += 5) pts.push(proj(c.slice(m*3, m*3+3))); }
+  pts.push(proj([0, 0, 0]));
+  const fit = fitBounds(pts, w, h); gridLines(g, fit, w, h, niceStep(Math.max(fit.x1-fit.x0, fit.y1-fit.y0)), 100);
+  g.fillStyle = COL.dim; g.font = '10px sans-serif'; g.fillText('cm', w - 22, 12);
+  path(g, fit, proj, T.hmap, r.i0, r.i1, COL.hand, 1.2, .18); path(g, fit, proj, T.hmap, r.a, i, COL.hand, 2.2, .95);
+  path(g, fit, proj, T.tgt, r.a, i, COL.tgt, 1.6, .9);
+  path(g, fit, proj, T.cmd, r.a, i, COL.cmd, 1.6, .9);
+  path(g, fit, proj, T.meas, r.a, i, COL.meas, 1.6, .9);
+  const skel = (ch, color, dash, width) => { if (!ch) return; g.strokeStyle = color; g.lineWidth = width; g.setLineDash(dash); g.beginPath();
+    for (let m = 0; m < 6; m++) { const q = fit.to(proj(ch.slice(m*3, m*3+3))); m ? g.lineTo(q[0], q[1]) : g.moveTo(q[0], q[1]); } g.stroke(); g.setLineDash([]); };
+  skel(T.chc[i], COL.cmd, [], 3); skel(T.chm[i], COL.meas, [6, 4], 2.4);
+  const P = [T.hmap[i], T.tgt[i], T.cmd[i], T.meas[i]].map(p => p ? fit.to(proj(p)) : null);
+  g.strokeStyle = '#ffffff55'; g.lineWidth = 1; g.beginPath(); let started = false;
+  P.forEach(p => { if (!p) return; started ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1]); started = true; }); g.stroke();
+  [COL.hand, COL.tgt, COL.cmd, COL.meas].forEach((c, k) => P[k] && dot(g, P[k], c, k === 0 ? 6 : 4.5));
+}
+
+function drawHandView(id, proj) {
+  const {g, w, h} = prep($(id)); const i = tickIdx(cur); const r = trailRange(i);
+  const pts = []; for (let k = r.i0; k <= r.i1; k++) pts.push(proj(handD[k])); pts.push(proj([0, 0, 0]));
+  const fit = fitBounds(pts, w, h); gridLines(g, fit, w, h, niceStep(Math.max(fit.x1-fit.x0, fit.y1-fit.y0)), 1);
+  g.fillStyle = COL.dim; g.font = '10px sans-serif'; g.fillText('cm', w - 22, 12);
+  const o = fit.to([0, 0]); g.strokeStyle = '#ffffff44'; g.beginPath(); g.moveTo(o[0]-6, o[1]); g.lineTo(o[0]+6, o[1]); g.moveTo(o[0], o[1]-6); g.lineTo(o[0], o[1]+6); g.stroke();
+  path(g, fit, proj, handD, r.i0, r.i1, COL.hand, 1.2, .18); path(g, fit, proj, handD, r.a, i, COL.hand, 2.4, .95);
+  if (T.seg[i]) dot(g, fit.to(proj(handD[i])), COL.hand, 6);
+}
+
+function drawRotation() {
+  const {g, w, h} = prep($('hr')); const i = tickIdx(cur); const R = qmat(T.hq[i]);
+  const axes = [[0, 'x right', '#ff6b6b'], [1, 'y up', '#6bff8a'], [2, 'z back (grip points −z)', '#6b9bff']];
+  const halves = [{x: w*0.25, name: 'front', p: v => [v[0], v[1]]}, {x: w*0.75, name: 'top', p: v => [v[0], -v[2]]}];
+  halves.forEach(hv => { const cy = h*0.5, L = Math.min(w/4, h/2) - 22;
+    g.strokeStyle = COL.grid; g.beginPath(); g.arc(hv.x, cy, L, 0, 7); g.stroke(); g.fillStyle = COL.dim; g.font = '10px sans-serif'; g.fillText(hv.name, hv.x - 10, 12);
+    axes.forEach(([k, , col]) => { const v = [R[0][k], R[1][k], R[2][k]], p = hv.p(v); g.strokeStyle = col; g.lineWidth = 3; g.beginPath(); g.moveTo(hv.x, cy); g.lineTo(hv.x + p[0]*L, cy - p[1]*L); g.stroke(); });
+    const f = [-R[0][2], -R[1][2], -R[2][2]], pf = hv.p(f); g.strokeStyle = COL.hand; g.lineWidth = 5; g.beginPath(); g.moveTo(hv.x, cy); g.lineTo(hv.x + pf[0]*L*1.05, cy - pf[1]*L*1.05); g.stroke(); });
+  g.fillStyle = COL.dim; g.font = '11px sans-serif'; const e = rotE[i]; const eu = eulerYXZ(R);
+  g.fillText('orange = where the controller points. red x, green y, blue z.', 10, h - 22);
+  g.fillText(`since engage: yaw ${fmt(e.yaw)}°  pitch ${fmt(e.pitch)}°  roll ${fmt(e.roll)}°`, 10, h - 8);
+}
+
+// ---------- time plots
+let plotDefs = [];
+function mkPlot(title, unit, series) { const card = document.createElement('div'); card.className = 'card';
+  card.innerHTML = `<h3>${title} <span style="text-transform:none;color:#6c7684">${unit}</span></h3><canvas></canvas>`; $('plots').appendChild(card);
+  const c = card.querySelector('canvas'); c.addEventListener('click', ev => { const b = c.getBoundingClientRect(); const f = (ev.clientX - b.left - 34) / (b.width - 44);
+    seek(win[0] + Math.max(0, Math.min(1, f)) * (win[1] - win[0])); });
+  plotDefs.push({c, series}); }
+function buildPlots() {
+  $('plots').innerHTML = ''; plotDefs = [];
+  const JN = ['base', 'shoulder', 'elbow', 'wrist tilt', 'wrist roll'];
+  for (let j = 0; j < 5; j++) mkPlot('Joint: ' + JN[j], 'deg', [
+    {t: T.t, v: T.qc.map(q => q[j] * 57.2958), c: COL.cmd, n: 'commanded'},
+    {t: A.cmd.map(c => c[0]), v: A.cmd.map(c => c[1][j]), c: COL.sent, n: 'sent', step: true},
+    {t: A.fb.map(f => f[0]), v: A.fb.map(f => f[1][j] * 57.2958), c: COL.meas, n: 'measured'}]);
+  ['x (forward)', 'y (left)', 'z (up)'].forEach((n, k) => mkPlot('Tool ' + n, 'mm', [
+    {t: T.t, v: T.hmap.map(p => p[k] * 1000), c: COL.hand, n: 'hand mapped'}, {t: T.t, v: T.tgt.map(p => p[k] * 1000), c: COL.tgt, n: 'target'},
+    {t: T.t, v: T.cmd.map(p => p[k] * 1000), c: COL.cmd, n: 'commanded'}, {t: T.t, v: T.meas.map(p => p ? p[k] * 1000 : null), c: COL.meas, n: 'measured'}]));
+  mkPlot('Hand position since engage (Quest frame)', 'cm', [
+    {t: T.t, v: handD.map(p => p[0]), c: '#ff6b6b', n: 'x right'}, {t: T.t, v: handD.map(p => p[1]), c: '#6bff8a', n: 'y up'}, {t: T.t, v: handD.map(p => p[2]), c: '#6b9bff', n: 'z back'}]);
+  mkPlot('Hand rotation since engage', 'deg', [
+    {t: T.t, v: rotE.map(e => e.yaw), c: '#ff6b6b', n: 'yaw'}, {t: T.t, v: rotE.map(e => e.pitch), c: '#6bff8a', n: 'pitch'}, {t: T.t, v: rotE.map(e => e.roll), c: '#6b9bff', n: 'roll'}]);
+  mkPlot('Gaps', 'mm', [
+    {t: T.t, v: T.hmap.map((p, k) => dist(p, T.tgt[k])), c: COL.tgt, n: 'clamp (hand−target)'},
+    {t: T.t, v: T.tgt.map((p, k) => dist(p, T.cmd[k])), c: COL.cmd, n: 'IK (target−cmd)'},
+    {t: T.t, v: T.cmd.map((p, k) => dist(p, T.meas[k])), c: COL.meas, n: 'arm (cmd−meas)'}]);
+  mkPlot('Timing', 'ms', [
+    {t: A.lat.map(l => l[0]), v: A.lat.map(l => l[1]), c: COL.hand, n: 'Quest→server'},
+    {t: A.cmd.map(c => c[0]), v: A.cmd.map(c => c[2] * 1000), c: COL.sent, n: 'tick→serial write'},
+    {t: A.fb.map(f => f[0]), v: A.fb.map(f => f[2] * 1000), c: COL.meas, n: 'feedback round trip'}]);
+}
+function drawPlots() {
+  plotDefs.forEach(pd => { const {g, w, h} = prep(pd.c); const L = 34, Rr = 10, Tp = 6, B = 16, pw = w - L - Rr, ph = h - Tp - B;
+    let lo = 1e18, hi = -1e18;
+    pd.series.forEach(s => { const a = bs(s.t, win[0]), b = bs(s.t, win[1]); for (let k = a; k <= b; k++) { const v = s.v[k]; if (v == null || !isFinite(v) || s.t[k] < win[0] || s.t[k] > win[1]) continue; lo = Math.min(lo, v); hi = Math.max(hi, v); } });
+    if (!isFinite(lo)) { lo = -1; hi = 1; } if (hi - lo < 1e-6) { lo -= 1; hi += 1; } const m = (hi - lo) * 0.08; lo -= m; hi += m;
+    const X = t => L + (t - win[0]) / (win[1] - win[0]) * pw, Y = v => Tp + (1 - (v - lo) / (hi - lo)) * ph;
+    g.strokeStyle = COL.grid; g.fillStyle = COL.dim; g.font = '10px sans-serif'; g.lineWidth = 1;
+    const st = niceStep(hi - lo, 4); for (let v = Math.ceil(lo / st) * st; v <= hi; v += st) { g.beginPath(); g.moveTo(L, Y(v)); g.lineTo(w - Rr, Y(v)); g.stroke(); g.fillText(Math.abs(v) < 10 ? v.toFixed(1) : v.toFixed(0), 2, Y(v) + 3); }
+    pd.series.forEach(s => { g.strokeStyle = s.c; g.lineWidth = 1.5; g.beginPath(); let open = false, lastV = null; const a = Math.max(0, bs(s.t, win[0]) - 1);
+      for (let k = a; k < s.t.length && s.t[k] <= win[1] + 0.2; k++) { const v = s.v[k]; if (v == null || !isFinite(v)) { open = false; continue; }
+        if (k > 0 && s.t[k] - s.t[k-1] > 0.4) open = false;
+        const x = X(s.t[k]), y = Y(v); if (!open) { g.moveTo(x, y); open = true; } else { if (s.step && lastV != null) g.lineTo(x, Y(lastV)); g.lineTo(x, y); } lastV = v; }
+      g.stroke(); });
+    const cx = X(cur); g.strokeStyle = '#ffffffaa'; g.beginPath(); g.moveTo(cx, Tp); g.lineTo(cx, Tp + ph); g.stroke();
+    let lx = L + 4; g.font = '10px sans-serif'; pd.series.forEach(s => { g.fillStyle = s.c; g.fillRect(lx, h - 11, 9, 3); g.fillStyle = COL.dim; g.fillText(s.n, lx + 12, h - 6); lx += 18 + g.measureText(s.n).width; });
+  });
+}
+
+// ---------- readout + main render
+function render() {
+  if (!T) return; const i = tickIdx(cur);
+  drawArmView('at', PROJ.top); drawArmView('as', PROJ.side); drawArmView('af', PROJ.front);
+  drawHandView('hf', PROJ.hf); drawHandView('ht', PROJ.ht); drawRotation(); drawPlots();
+  const clamp = dist(T.hmap[i], T.tgt[i]), ik = dist(T.tgt[i], T.cmd[i]), arm = dist(T.cmd[i], T.meas[i]);
+  const h = handD[i], act = T.seg[i] ? 'engaged' : 'idle';
+  $('gaps').innerHTML = `<span><b>${act}</b> seg ${T.seg[i]}</span><span><b>hand since engage</b> x ${fmt(h[0],1)} y ${fmt(h[1],1)} z ${fmt(h[2],1)} cm</span>` +
+    `<span><b>clamp gap</b> ${fmt(clamp,1)} mm</span><span><b>IK gap</b> ${fmt(ik,1)} mm</span><span><b>arm gap</b> ${fmt(arm,1)} mm</span>` +
+    `<span><b>pos err</b> ${fmt(T.err[i]*1000,1)} mm</span><span><b>feedback age</b> ${T.age[i] == null ? '–' : fmt(T.age[i]*1000)} ms</span>` +
+    `<span><b>link ref</b> ${T.ref[i]}</span><span><b>joint at limit</b> ${T.lim[i] ? 'YES' : 'no'}</span><span><b>edge</b> ${T.edge[i] ? 'YES' : 'no'}</span><span><b>slow mode</b> ${T.prec[i] ? 'on' : 'off'}</span>`;
+  $('clock').textContent = `${cur.toFixed(2)} s`;
+  $('slider').value = Math.round((cur - win[0]) / (win[1] - win[0]) * 1000);
+}
+function seek(t) { cur = Math.max(win[0], Math.min(win[1], t)); render(); }
+function frame(ts) { if (playing) { const dt = (ts - lastFrame) / 1000; cur += dt * +$('speed').value; if (cur >= win[1]) { cur = win[1]; playing = false; $('play').textContent = '▶ play'; } render(); } lastFrame = ts; requestAnimationFrame(frame); }
+
+$('armSel').innerHTML = Object.keys(D.arms).map(a => `<option>${a}</option>`).join('');
+$('armSel').onchange = e => setArm(e.target.value);
+$('segSel').onchange = e => setSeg(+e.target.value);
+$('trail').onchange = render;
+$('slider').oninput = e => seek(win[0] + e.target.value / 1000 * (win[1] - win[0]));
+$('play').onclick = () => { playing = !playing; if (playing && cur >= win[1] - 0.01) cur = win[0]; $('play').textContent = playing ? '❚❚ pause' : '▶ play'; };
+window.addEventListener('resize', render);
+document.addEventListener('keydown', e => { if (e.code === 'Space') { e.preventDefault(); $('play').click(); } if (e.code === 'ArrowRight') seek(cur + 0.05); if (e.code === 'ArrowLeft') seek(cur - 0.05); });
+setArm(Object.keys(D.arms)[0]); requestAnimationFrame(frame);
+</script></body></html>

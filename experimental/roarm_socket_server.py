@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+import m3_recorder
 from m3_arm import M3Arm, M3ArmOptions
 from m3_kinematics import IkConfig
 from m3_teleop import M3TeleopConfig
@@ -1372,6 +1373,9 @@ def main():
     g.add_argument("--m3-coupled-ik", action="store_true",
                    help="use the older coupled IK (wrist helps position) instead of the decoupled one "
                         "(base/shoulder/elbow own position, wrist owns orientation)")
+    g.add_argument("--m3-record-dir", type=Path, default=Path(__file__).resolve().parent / "teleop_logs",
+                   help="where teleop session recordings (controller 6 DoF, arm commands, feedback) go")
+    g.add_argument("--m3-no-record", action="store_true", help="do not record the teleop session")
     g.add_argument("--m3-no-orientation", action="store_true", help="position only, ignore controller rotation")
     g.add_argument("--m3-link-limit", type=float, default=0.06,
                    help="how far (m) your hand may run ahead of the arm before the clutch slips. "
@@ -1404,6 +1408,14 @@ def main():
         parser.error("--ema-alpha must be in (0, 1]")
     EMA_ALPHA, MAX_STEP_MM = args.ema_alpha, args.max_step_mm
     JOINT_SPD, JOINT_ACC = args.joint_spd, args.joint_acc
+    if "m3" in (args.arm_model, args.right_arm_model, args.left_arm_model) and not args.m3_no_record:
+        rec = m3_recorder.start(args.m3_record_dir, {
+            "argv": sys.argv[1:], "scale": args.m3_scale, "precision_factor": args.m3_precision,
+            "stage": args.m3_stage, "link_limit": args.m3_link_limit,
+            "decoupled_ik": not args.m3_coupled_ik, "send_hz": args.m3_send_hz,
+            "feedback_hz": args.m3_feedback_hz, "no_orientation": args.m3_no_orientation,
+            "note": "all t values: seconds on the server's monotonic clock since mono_origin"})
+        print(f"[rec] recording teleop session to {rec.path}")
 
     args.command_log.parent.mkdir(parents=True, exist_ok=True)
     COMMAND_LOG_FILE = args.command_log.open("a", encoding="utf-8")

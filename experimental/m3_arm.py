@@ -70,6 +70,7 @@ class M3Arm:
             raise RuntimeError(f"{self.name}: no T:1051 feedback within "
                                f"{self.opts.startup_feedback_timeout_s}s; is this an M3 on this port?")
         self.teleop = M3ArmTeleop(cfg=self.teleop_cfg, q_init_fw=fb.q_rad)
+        self.teleop.name = self.name
         model_xyz, _ = self.teleop.tool_pose()
         self.home_xyz_mm = fb.xyz_mm.copy() if fb.xyz_mm is not None else self._fw_from_model(self.teleop.q) * 1000.0
         self._last_fb_stamp = fb.t_mono

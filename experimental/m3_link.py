@@ -28,6 +28,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+import m3_recorder
+
 # SDK-equivalent defaults: roarm_sdk converts speed 500 / acc 50 to these wire values.
 DEFAULT_SPD_WIRE = 500 * 180 / 2048
 DEFAULT_ACC_WIRE = 50 * 180 / (254 * 100)
@@ -165,6 +167,7 @@ class M3SerialLink:
             return False
 
     def _poll_feedback(self) -> None:
+        t_req = time.monotonic()
         if not self._write(b'{"T":105}\n'):
             return
         deadline = time.monotonic() + self.feedback_timeout_s
@@ -187,6 +190,11 @@ class M3SerialLink:
                             g_deg = math.degrees(fb.gripper_rad)
                             self._h_hold = 180.0 - g_deg if self.gripper_wire == "inverted" else g_deg
                         self.stats.feedback_ok += 1
+                        rec = m3_recorder.active()
+                        if rec is not None:
+                            rec.log("fb", t_mono=fb.t_mono, arm=self.name, t_req=rec.rel(t_req),
+                                    q=m3_recorder.r(fb.q_rad), g=m3_recorder.r(fb.gripper_rad),
+                                    xyz_mm=m3_recorder.r(fb.xyz_mm, 2))
                         return
             else:
                 time.sleep(0.001)
@@ -208,11 +216,21 @@ class M3SerialLink:
                     q_deg = np.degrees(target.q_rad)
                     if target.gripper_wire_deg is not None:
                         h = target.gripper_wire_deg
+                    t_w = time.monotonic()
                     if self._write(encode_t122(q_deg, h, self.spd, self.acc, self.resolution)):
                         self.stats.commands_sent += 1
                         self._sent_stamp = target.stamp
+                        rec = m3_recorder.active()
+                        if rec is not None:
+                            rec.log("cmd", t_mono=t_w, arm=self.name, type="T122",
+                                    src_t=rec.rel(target.stamp), q_deg=m3_recorder.r(q_deg, 3),
+                                    h=m3_recorder.r(h, 2), spd=self.spd, acc=self.acc,
+                                    write_ms=m3_recorder.r(self.stats.write_ms_avg, 2))
                         if target.gripper_active and target.gripper_wire_deg is not None:
                             self._write(encode_t121_gripper(h, self.spd, self.acc, self.resolution))
+                            if rec is not None:
+                                rec.log("cmd", arm=self.name, type="T121", src_t=rec.rel(target.stamp),
+                                        h=m3_recorder.r(h, 2))
             if now >= next_fb:
                 next_fb = now + self.feedback_period
                 self._poll_feedback()

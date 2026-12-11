@@ -42,6 +42,7 @@ if str(_ROOT) not in sys.path:
 from third_party.vr_teleop_kit.pose_mapping import (  # noqa: E402
     ClutchPoseMapper, quat_conj, quat_mul, quat_to_rotvec, rotvec_to_quat)
 
+import m3_recorder  # noqa: E402
 from m3_kinematics import HOME_Q_RAD, IkConfig, M3Kinematics, N_JOINTS  # noqa: E402
 
 # Quest world (x right, y up, z back) -> arm base (x forward, y left, z up).
@@ -52,6 +53,10 @@ def yaw_from_quat_xyzw(q) -> float:
     """Yaw about world-up (+y) from an (x, y, z, w) quaternion."""
     x, y, z, w = (float(v) for v in q)
     return math.atan2(2.0 * (w * y + x * z), 1.0 - 2.0 * (y * y + z * z))
+
+
+def r4(v: float) -> float:
+    return round(float(v), 4)
 
 
 def rot_y(angle: float) -> np.ndarray:
@@ -120,6 +125,9 @@ class M3ArmTeleop:
             rot_reach_limit=self.cfg.rot_reach_limit, pos_reach_limit=self.cfg.pos_reach_limit)
         q0 = HOME_Q_RAD if q_init_fw is None else np.asarray(q_init_fw, float)
         self.q = self.kin.from_firmware(q0)          # sim convention, rad
+        self.name = ""                                 # set by M3Arm; only used to label recordings
+        self._seg = 0                                   # engage counter (recording)
+        self._t_now = 0.0
         self._lock = threading.Lock()
         self._msg: dict | None = None
         self._msg_time = 0.0
@@ -150,6 +158,12 @@ class M3ArmTeleop:
         with self._lock:
             self._msg = msg
             self._msg_time = time.monotonic() if now is None else now
+        rec = m3_recorder.active()
+        if rec is not None:
+            rec.log("pose", arm=self.name, seq=msg.get("seq"), tq=msg.get("time_ms"),
+                    engaged=bool(msg.get("engaged", False)), precision=bool(msg.get("precision", False)),
+                    home=bool(msg.get("home", False)), pos=m3_recorder.r(msg.get("pos")),
+                    quat=m3_recorder.r(msg.get("quat")), viewer_quat=m3_recorder.r(msg.get("viewer_quat")))
 
     def sync_from_feedback(self, q_fw_rad: np.ndarray, force: bool = False) -> None:
         """Adopt the arm's real joint angles. Ignored while the operator is driving.
@@ -198,6 +212,21 @@ class M3ArmTeleop:
         self._q_lock = ee_quat.copy()
         self._base0 = float(self.q[0])
         self._engaged = True
+        self._seg += 1
+        rec = m3_recorder.active()
+        if rec is not None:
+            rec.log("engage", t_mono=self._t_now or None, arm=self.name, seg=self._seg,
+                    ctrl_pos=m3_recorder.r(pos), ctrl_quat=m3_recorder.r(quat_wxyz),
+                    ee_pos=m3_recorder.r(ee_pos), ee_quat=m3_recorder.r(ee_quat),
+                    R=m3_recorder.r(self.mapper.R), scale=self.mapper.scale,
+                    scale_rot=self.mapper.scale_rotation, yaw=m3_recorder.r(yaw),
+                    precision=self._precision, stage=self.cfg.stage,
+                    q=m3_recorder.r(self.kin.to_firmware(self.q)))
+
+    def _log_release(self, reason: str) -> None:
+        rec = m3_recorder.active()
+        if rec is not None and self._engaged:
+            rec.log("release", t_mono=self._t_now or None, arm=self.name, seg=self._seg, reason=reason)
 
     @property
     def at_edge(self) -> bool:
@@ -267,6 +296,28 @@ class M3ArmTeleop:
             self._quat_f = qf / np.linalg.norm(qf)
         return self._pos_f, self._quat_f
 
+    def _log_tick(self, rec, now, dt, pos_f, quat_f, ee_ref, fresh, t_pos, t_quat, goal_quat, res) -> None:
+        m = self.mapper
+        hand_map = m._ee_engage_pos + m.R @ (m.scale * (pos_f - m._ctrl_engage_pos))   # no clamp
+        cmd_pos, cmd_quat = self.kin.fk(self.q)
+        q_meas = None
+        meas_pos = None
+        if self._q_meas is not None:
+            q_meas = self.kin.to_firmware(self._q_meas)
+            meas_pos = self.kin.fk(self._q_meas)[0]
+        rec.log("tick", t_mono=now, arm=self.name, seg=self._seg, dt=r4(dt),
+                hand=m3_recorder.r(pos_f), hand_quat=m3_recorder.r(quat_f),
+                hand_map=m3_recorder.r(hand_map), target=m3_recorder.r(t_pos),
+                target_quat=m3_recorder.r(t_quat), goal_quat=m3_recorder.r(goal_quat),
+                ref=m3_recorder.r(ee_ref), ref_src="meas" if fresh else "cmd",
+                q_cmd=m3_recorder.r(self.kin.to_firmware(self.q)), cmd=m3_recorder.r(cmd_pos),
+                cmd_quat=m3_recorder.r(cmd_quat), q_meas=m3_recorder.r(q_meas),
+                meas=m3_recorder.r(meas_pos),
+                fb_age=None if self._q_meas is None else r4(now - self._q_meas_time),
+                pos_err=r4(res.pos_error_m), rot_err=r4(res.rot_error_rad),
+                sing=r4(res.singularity), at_limit=bool(res.at_limit), edge=bool(self._edge),
+                precision=self._precision)
+
     def _gripper_output(self) -> tuple[float | None, bool]:
         lo, hi = self.cfg.gripper_open_wire_deg, self.cfg.gripper_closed_wire_deg
         if lo is None or hi is None:
@@ -277,6 +328,7 @@ class M3ArmTeleop:
     def tick(self, now: float | None = None, dt: float = 0.01) -> TickOutput:
         now = time.monotonic() if now is None else now
         dt_scale = max(0.2, min(dt / 0.01, 5.0))
+        self._t_now = now
         with self._lock:
             msg, msg_time = self._msg, self._msg_time
             info: dict = {}
@@ -289,6 +341,7 @@ class M3ArmTeleop:
                 self.q = q0 + s * (self.kin.from_firmware(HOME_Q_RAD) - q0)
                 if s >= 1.0:
                     self._ramp = None
+                    self._log_release("home done")
                     self._engaged = False
                     self.mapper.disengage()
                 info["ramp"] = s
@@ -340,11 +393,16 @@ class M3ArmTeleop:
                         self._update_edge(res, q_before, dt_scale, now)
                         info.update(pos_err_mm=res.pos_error_m * 1000, rot_err=res.rot_error_rad,
                                     sing=res.singularity, at_limit=res.at_limit)
+                        rec = m3_recorder.active()
+                        if rec is not None:
+                            self._log_tick(rec, now, dt, pos_f, quat_f, ee_pos, fresh, t_pos, t_quat,
+                                           goal_quat, res)
                     g = msg.get("gripper")
                     if g is not None:
                         self._gripper_closure = float(np.clip(g, 0.0, 1.0))
                 else:
                     if self._engaged:
+                        self._log_release("trigger released")
                         self.mapper.disengage()
                         self._engaged = False
                     self._edge, self._edge_count = False, 0
@@ -353,6 +411,7 @@ class M3ArmTeleop:
                 # Stale or no data: stop following, and re-anchor when data returns.
                 self._edge, self._edge_count = False, 0
                 if self._engaged:
+                    self._log_release("stale")
                     self.mapper.disengage()
                     self._engaged = False
                 self._pos_f = self._quat_f = None
