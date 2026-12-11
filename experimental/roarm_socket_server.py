@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Callable
 
 from m3_arm import M3Arm, M3ArmOptions
+from m3_kinematics import IkConfig
 from m3_teleop import M3TeleopConfig
 
 import serial
@@ -1366,8 +1367,11 @@ def main():
                    help="how joint degrees are written; 'int' is the proven 1-degree path")
     g.add_argument("--m3-gripper-wire", choices=["same", "inverted"], default="same",
                    help="gripper feedback vs command convention; find it with m3_link_test.py")
-    g.add_argument("--m3-scale", type=float, default=1.0, help="hand-to-arm motion gain")
+    g.add_argument("--m3-scale", type=float, default=1.5, help="hand-to-arm motion gain")
     g.add_argument("--m3-precision", type=float, default=0.3, help="gain multiplier while precision is held")
+    g.add_argument("--m3-coupled-ik", action="store_true",
+                   help="use the older coupled IK (wrist helps position) instead of the decoupled one "
+                        "(base/shoulder/elbow own position, wrist owns orientation)")
     g.add_argument("--m3-no-orientation", action="store_true", help="position only, ignore controller rotation")
     g.add_argument("--m3-link-limit", type=float, default=0.06,
                    help="how far (m) your hand may run ahead of the arm before the clutch slips. "
@@ -1447,6 +1451,7 @@ def main():
                         scale=args.m3_scale, precision_factor=args.m3_precision,
                         use_orientation=not args.m3_no_orientation, stage=args.m3_stage,
                         pos_reach_limit=args.m3_link_limit,
+                        ik=IkConfig(decoupled=not args.m3_coupled_ik),
                         gripper_open_wire_deg=args.m3_gripper_open_deg,
                         gripper_closed_wire_deg=args.m3_gripper_closed_deg),
                     M3ArmOptions(

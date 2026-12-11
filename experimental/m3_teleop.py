@@ -62,8 +62,8 @@ def rot_y(angle: float) -> np.ndarray:
 @dataclass
 class M3TeleopConfig:
     r_calib: list = field(default_factory=lambda: [row[:] for row in DEFAULT_R_CALIB])
-    scale: float = 1.0
-    scale_rotation: float = 1.0
+    scale: float = 1.5
+    scale_rotation: float = 1.5
     precision_factor: float = 0.3
     use_orientation: bool = True
     # Learning stages, each unlocking more of the controller:

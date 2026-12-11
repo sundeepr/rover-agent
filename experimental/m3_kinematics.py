@@ -118,6 +118,10 @@ class IkConfig:
     lam_proj: float = 0.003        # damping of the null-space projector (keep small)
     max_dq_rad: float = 0.06       # per-call joint step cap (e.g. 0.06 rad at 100 Hz = 6 rad/s)
     max_dq_rad_wrist: float = 0.15
+    # Decoupled solve: base/shoulder/elbow (3 joints, 3 unknowns) own the tool position and the
+    # two wrist joints own orientation, so a wrist twist never drags the position around and the
+    # arm joints no longer wander while the wrist is busy. False = the older coupled solve.
+    decoupled: bool = True
 
 
 @dataclass
@@ -184,6 +188,65 @@ class M3Kinematics:
     # ---- IK ----------------------------------------------------------------------
     def step(self, q: np.ndarray, target_pos: np.ndarray, target_quat: np.ndarray | None,
              dt_scale: float = 1.0) -> IkResult:
+        """One IK step from `q` toward the target pose (decoupled or coupled, see IkConfig)."""
+        if self.cfg.decoupled:
+            return self._step_decoupled(q, target_pos, target_quat, dt_scale)
+        return self._step_coupled(q, target_pos, target_quat, dt_scale)
+
+    def _step_decoupled(self, q: np.ndarray, target_pos: np.ndarray,
+                        target_quat: np.ndarray | None, dt_scale: float = 1.0) -> IkResult:
+        """Wrist first, then arm:
+          1. joints 3-4 take a damped least-squares step on the orientation error (whatever part
+             of it two wrist joints can reach; the rest is simply left over),
+          2. joints 0-2 take a damped least-squares step on the position error of the tool point
+             measured AFTER that wrist move, so the wrist's own swing of the tool is compensated
+             immediately. Position never uses the wrist joints.
+        Same per-joint step caps as the coupled solve, scaled by `dt_scale`."""
+        cfg = self.cfg
+        q = np.asarray(q, float)
+        cap = np.array([cfg.max_dq_rad] * 3 + [cfg.max_dq_rad_wrist] * 2) * dt_scale
+        q1 = q.copy()
+
+        if target_quat is not None:
+            _, jr = self._jacobians(q)
+            quat = np.zeros(4)
+            mujoco.mju_mat2Quat(quat, self.data.site_xmat[self._tcp])
+            e_r = cfg.rot_gain * rotvec_error(target_quat, quat)
+            jw = jr[:, 3:]
+            dq_w = jw.T @ np.linalg.solve(jw @ jw.T + (cfg.lam_rot ** 2) * np.eye(3), e_r)
+            ratio = float(np.max(np.abs(dq_w) / cap[3:]))
+            if ratio > 1.0:
+                dq_w = dq_w / ratio
+            q1[3:] = q[3:] + dq_w
+
+        jp, jr = self._jacobians(q1)
+        pos = self.data.site_xpos[self._tcp].copy()
+        quat = np.zeros(4)
+        mujoco.mju_mat2Quat(quat, self.data.site_xmat[self._tcp])
+        e_p = np.asarray(target_pos, float) - pos
+        ja = jp[:, :3]
+        sigma_min = float(np.linalg.svd(ja, compute_uv=False)[-1])
+        sing = float(np.clip(1.0 - sigma_min / cfg.sigma_ref, 0.0, 1.0))
+        lam_p = cfg.lam_pos + cfg.lam_pos_max * sing * sing
+        dq_a = ja.T @ np.linalg.solve(ja @ ja.T + (lam_p ** 2) * np.eye(3), e_p)
+        ratio = float(np.max(np.abs(dq_a) / cap[:3]))
+        if ratio > 1.0:
+            dq_a = dq_a / ratio
+        q1[:3] = q[:3] + dq_a
+
+        clipped = np.clip(q1, self.limits[:, 0], self.limits[:, 1])
+        at_limit = bool(np.any(clipped != q1))
+        e_r_out = rotvec_error(target_quat, quat) if target_quat is not None else np.zeros(3)
+        return IkResult(
+            q=clipped,
+            pos_error_m=float(np.linalg.norm(e_p)),
+            rot_error_rad=float(np.linalg.norm(e_r_out)),
+            singularity=sing,
+            at_limit=at_limit,
+        )
+
+    def _step_coupled(self, q: np.ndarray, target_pos: np.ndarray, target_quat: np.ndarray | None,
+                      dt_scale: float = 1.0) -> IkResult:
         """One damped-least-squares step from `q` toward the target pose.
 
         The per-step joint caps in IkConfig are defined for a 100 Hz loop; pass
