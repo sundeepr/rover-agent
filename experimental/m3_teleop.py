@@ -93,6 +93,10 @@ class M3TeleopConfig:
     stage1_scale: float = 0.5
     pos_reach_limit: float | None = 0.06      # m the target may run ahead of the ARM'S MEASURED position
     rot_reach_limit: float | None = 0.4       # rad
+    # Stages 3-4: wrist tilt/roll copy your hand's pitch/roll about the same axes (engage angle +
+    # hand rotation), with no "keep the gripper pointing the same way" hold. False = the older
+    # world-orientation hold through the IK.
+    wrist_direct: bool = True
     measured_max_age_s: float = 0.3           # older feedback than this is ignored
     pose_filter_alpha: float = 0.6            # 1.0 = no filtering
     stale_s: float = 0.25                     # no message for this long -> hold and re-anchor
@@ -210,6 +214,7 @@ class M3ArmTeleop:
             self.mapper.set_R(self.r_calib @ rot_y(-yaw))
         self.mapper.engage(pos, quat_wxyz, ee_pos, ee_quat, pivot_armbase=None)
         self._q_lock = ee_quat.copy()
+        self._wrist0 = self.q[3:].copy()
         self._base0 = float(self.q[0])
         self._engaged = True
         self._seg += 1
@@ -284,6 +289,20 @@ class M3ArmTeleop:
             roll_axis = rot[:, 1]
             out += float(delta @ roll_axis) * roll_axis
         return quat_mul(rotvec_to_quat(out), q_hold)
+
+    def _wrist_direct(self, t_quat: np.ndarray, dt_scale: float) -> None:
+        """Wrist joints follow your hand directly: engage angle + the hand's rotation about each
+        wrist joint's axis. Reversing your hand returns the wrist by exactly the same amount."""
+        q_hold = quat_mul(np.array([math.cos((self.q[0] - self._base0) / 2), 0.0, 0.0,
+                                    math.sin((self.q[0] - self._base0) / 2)]), self._q_lock)
+        delta = quat_to_rotvec(quat_mul(t_quat, quat_conj(q_hold)))
+        q_axes = self.q.copy()
+        q_axes[3:] = self._wrist0                    # axes at the engage wrist, so they do not chase the wrist
+        _, jr = self.kin._jacobians(q_axes)
+        want = self._wrist0 + np.array([float(delta @ jr[:, 3]), float(delta @ jr[:, 4])])
+        want = np.clip(want, self.kin.limits[3:, 0], self.kin.limits[3:, 1])
+        cap = self.cfg.ik.max_dq_rad_wrist * dt_scale
+        self.q[3:] = self.q[3:] + np.clip(want - self.q[3:], -cap, cap)
 
     def _filter(self, pos: np.ndarray, quat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         a = self.cfg.pose_filter_alpha
@@ -387,7 +406,15 @@ class M3ArmTeleop:
                     if target is not None:
                         t_pos, t_quat = target
                         goal_quat = self._staged_orientation(t_quat) if self.cfg.use_orientation else None
-                        q_before = self.q
+                        q_before = self.q.copy()
+                        if (self.cfg.use_orientation and self.cfg.wrist_direct
+                                and self.cfg.stage in (3, 4)):
+                            if self.cfg.stage == 3:     # pitch only: roll stays at the engage angle
+                                self._wrist_direct(t_quat, dt_scale)
+                                self.q[4] = self._wrist0[1]
+                            else:
+                                self._wrist_direct(t_quat, dt_scale)
+                            goal_quat = None            # wrist already set; the IK solves position only
                         res = self.kin.step(self.q, t_pos, goal_quat, dt_scale=dt_scale)
                         self.q = res.q
                         self._update_edge(res, q_before, dt_scale, now)

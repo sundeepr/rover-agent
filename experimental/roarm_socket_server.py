@@ -1373,6 +1373,11 @@ def main():
     g.add_argument("--m3-coupled-ik", action="store_true",
                    help="use the older coupled IK (wrist helps position) instead of the decoupled one "
                         "(base/shoulder/elbow own position, wrist owns orientation)")
+    g.add_argument("--m3-wrist-hold", action="store_true",
+                   help="stages 3-4: keep the gripper's world orientation through the IK (older) "
+                        "instead of the wrist copying your hand's pitch/roll directly")
+    g.add_argument("--m3-rot-limit", type=float, default=1.5,
+                   help="rad the orientation target may run ahead of the arm's measured orientation")
     g.add_argument("--m3-record-dir", type=Path, default=Path(__file__).resolve().parent / "teleop_logs",
                    help="where teleop session recordings (controller 6 DoF, arm commands, feedback) go")
     g.add_argument("--m3-no-record", action="store_true", help="do not record the teleop session")
@@ -1463,6 +1468,7 @@ def main():
                         scale=args.m3_scale, precision_factor=args.m3_precision,
                         use_orientation=not args.m3_no_orientation, stage=args.m3_stage,
                         pos_reach_limit=args.m3_link_limit,
+                        rot_reach_limit=args.m3_rot_limit, wrist_direct=not args.m3_wrist_hold,
                         ik=IkConfig(decoupled=not args.m3_coupled_ik),
                         gripper_open_wire_deg=args.m3_gripper_open_deg,
                         gripper_closed_wire_deg=args.m3_gripper_closed_deg),
