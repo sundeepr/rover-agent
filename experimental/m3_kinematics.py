@@ -44,7 +44,7 @@ DEFAULT_LIMITS_RAD = np.array([
     [-110.0 * _DEG, 90.0 * _DEG],     # shoulder
     [0.0 * _DEG, 190.0 * _DEG],       # elbow (measured: hardware never goes below ~0 deg; the old -64.7 let the model hyper-extend where the real arm stalls)
     [-110.0 * _DEG, 90.0 * _DEG],     # wrist tilt
-    [-90.0 * _DEG, 90.0 * _DEG],      # wrist roll
+    [-105.0 * _DEG, 105.0 * _DEG],    # wrist roll
 ])
 
 # Firmware home pose (SDK move_init): base 0, shoulder 0, elbow 90 deg, wrist 0, roll 0.

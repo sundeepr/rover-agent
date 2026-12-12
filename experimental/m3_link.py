@@ -64,6 +64,7 @@ class Feedback:
     gripper_rad: float
     xyz_mm: np.ndarray | None
     t_mono: float
+    extra: dict | None = None    # any other numeric fields in the reply (torB/torS/... servo effort)
 
 
 def parse_feedback_line(line: bytes | str, now: float | None = None) -> Feedback | None:
@@ -79,7 +80,10 @@ def parse_feedback_line(line: bytes | str, now: float | None = None) -> Feedback
         xyz = np.array([float(data[k]) for k in ("x", "y", "z")]) if all(k in data for k in "xyz") else None
     except (KeyError, TypeError, ValueError):
         return None
-    return Feedback(q, g, xyz, time.monotonic() if now is None else now)
+    known = {"T", "b", "s", "e", "t", "r", "g", "x", "y", "z", "tit"}
+    extra = {k: v for k, v in data.items()
+             if k not in known and isinstance(v, (int, float)) and not isinstance(v, bool)}
+    return Feedback(q, g, xyz, time.monotonic() if now is None else now, extra or None)
 
 
 @dataclass
@@ -194,7 +198,7 @@ class M3SerialLink:
                         if rec is not None:
                             rec.log("fb", t_mono=fb.t_mono, arm=self.name, t_req=rec.rel(t_req),
                                     q=m3_recorder.r(fb.q_rad), g=m3_recorder.r(fb.gripper_rad),
-                                    xyz_mm=m3_recorder.r(fb.xyz_mm, 2))
+                                    xyz_mm=m3_recorder.r(fb.xyz_mm, 2), extra=fb.extra)
                         return
             else:
                 time.sleep(0.001)
