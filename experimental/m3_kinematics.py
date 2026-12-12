@@ -42,7 +42,7 @@ _DEG = math.pi / 180.0
 DEFAULT_LIMITS_RAD = np.array([
     [-180.0 * _DEG, 180.0 * _DEG],    # base
     [-110.0 * _DEG, 90.0 * _DEG],     # shoulder
-    [-64.7 * _DEG, 190.0 * _DEG],     # elbow
+    [0.0 * _DEG, 190.0 * _DEG],       # elbow (measured: hardware never goes below ~0 deg; the old -64.7 let the model hyper-extend where the real arm stalls)
     [-110.0 * _DEG, 90.0 * _DEG],     # wrist tilt
     [-90.0 * _DEG, 90.0 * _DEG],      # wrist roll
 ])
