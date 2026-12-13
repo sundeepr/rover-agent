@@ -1388,9 +1388,18 @@ def main():
     g.add_argument("--m3-stage", type=int, choices=[1, 2, 3, 4, 5], default=1,
                    help="learning stage: 1 position only, slow; 2 position only; 3 + wrist pitch; "
                         "4 + wrist roll; 5 full orientation tracking")
-    g.add_argument("--m3-gripper-open-deg", type=float, default=None,
-                   help="firmware gripper angle when open (gripper is left alone until both are set)")
-    g.add_argument("--m3-gripper-closed-deg", type=float, default=None)
+    g.add_argument("--m3-gripper-open-deg", type=float, default=145.0,
+                   help="firmware gripper angle when open, for both arms unless a per-arm option "
+                        "overrides it (default 145; a negative open or closed value leaves that "
+                        "arm's gripper alone)")
+    g.add_argument("--m3-gripper-closed-deg", type=float, default=180.0,
+                   help="firmware gripper angle when closed, for both arms unless a per-arm "
+                        "option overrides it (default 180)")
+    for side in ("right", "left"):
+        g.add_argument(f"--m3-{side}-gripper-open-deg", type=float, default=None,
+                       help=f"{side} arm only: open angle (overrides --m3-gripper-open-deg)")
+        g.add_argument(f"--m3-{side}-gripper-closed-deg", type=float, default=None,
+                       help=f"{side} arm only: closed angle (overrides --m3-gripper-closed-deg)")
     parser.add_argument("--arm-config", type=str, default=None,
                         help="JSON file of per-model profile overrides, e.g. {\"m3\": {\"min_radial\": 60}}")
     parser.add_argument(
@@ -1450,6 +1459,14 @@ def main():
         except (OSError, serial.SerialException) as error:
             print(f"[!] {name} arm unavailable on {path}: {error}")
 
+    def gripper_angles(side: str) -> tuple[float | None, float | None]:
+        """Per-arm open/closed gripper angles; a negative value leaves that gripper alone."""
+        opened = getattr(args, f"m3_{side}_gripper_open_deg")
+        closed = getattr(args, f"m3_{side}_gripper_closed_deg")
+        opened = args.m3_gripper_open_deg if opened is None else opened
+        closed = args.m3_gripper_closed_deg if closed is None else closed
+        return (opened, closed) if opened >= 0 and closed >= 0 else (None, None)
+
     states = {}
     if serial_ports:
         time.sleep(2)
@@ -1470,8 +1487,8 @@ def main():
                         pos_reach_limit=args.m3_link_limit,
                         rot_reach_limit=args.m3_rot_limit, wrist_direct=not args.m3_wrist_hold,
                         ik=IkConfig(decoupled=not args.m3_coupled_ik),
-                        gripper_open_wire_deg=args.m3_gripper_open_deg,
-                        gripper_closed_wire_deg=args.m3_gripper_closed_deg),
+                        gripper_open_wire_deg=gripper_angles(name)[0],
+                        gripper_closed_wire_deg=gripper_angles(name)[1]),
                     M3ArmOptions(
                         send_hz=args.m3_send_hz, feedback_hz=args.m3_feedback_hz,
                         spd=args.m3_spd if args.m3_spd is not None else DEFAULT_SPD_WIRE,
