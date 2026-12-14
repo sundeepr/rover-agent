@@ -30,7 +30,7 @@ FW_TOOL_OFFSET_M = np.array([0.0, 0.0434, 0.0071])
 class M3ArmOptions:
     control_hz: float = 100.0
     send_hz: float = 30.0
-    feedback_hz: float = 8.0
+    feedback_hz: float = 15.0
     spd: float = DEFAULT_SPD_WIRE
     acc: float = DEFAULT_ACC_WIRE
     resolution: str = "float"          # "float" | "round" | "int"

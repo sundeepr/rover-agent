@@ -104,12 +104,16 @@ class _Target:
 
 
 class M3SerialLink:
-    """Owns one serial port; sends the latest target at `send_hz`, polls feedback at `feedback_hz`."""
+    """Owns one serial port; sends the latest target at `send_hz`, polls feedback at `feedback_hz`.
 
-    def __init__(self, ser, name: str = "arm", send_hz: float = 30.0, feedback_hz: float = 8.0,
+    A T:105 reply takes about 50 ms at 115200 baud, so polling never waits for it: the request goes
+    out, commands keep flowing, and the reply is picked up when it arrives. At most one request is
+    outstanding; it is counted as missed after `feedback_timeout_s`."""
+
+    def __init__(self, ser, name: str = "arm", send_hz: float = 30.0, feedback_hz: float = 15.0,
                  spd: float = DEFAULT_SPD_WIRE, acc: float = DEFAULT_ACC_WIRE,
                  resolution: str = "float", enable_torque: bool = True,
-                 feedback_timeout_s: float = 0.04, gripper_wire: str = "same"):
+                 feedback_timeout_s: float = 0.3, gripper_wire: str = "same"):
         self.ser, self.name = ser, name
         self.send_period = 1.0 / send_hz
         self.feedback_period = 1.0 / feedback_hz if feedback_hz > 0 else float("inf")
@@ -130,6 +134,7 @@ class M3SerialLink:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._rx = bytearray()
+        self._fb_requested: float | None = None   # time of the unanswered T:105
 
     # ---- public -----------------------------------------------------------------
     def start(self) -> None:
@@ -176,41 +181,42 @@ class M3SerialLink:
             self.stats.last_error = f"write: {error}"
             return False
 
-    def _poll_feedback(self) -> None:
-        t_req = time.monotonic()
-        if not self._write(b'{"T":105}\n'):
+    def _request_feedback(self) -> None:
+        if self._write(b'{"T":105}\n'):
+            self._fb_requested = time.monotonic()
+
+    def _read_feedback(self) -> None:
+        """Take in whatever has arrived. Never blocks."""
+        try:
+            waiting = self.ser.in_waiting
+            chunk = self.ser.read(waiting) if waiting else b""
+        except Exception as error:
+            self.stats.last_error = f"read: {error}"
             return
-        deadline = time.monotonic() + self.feedback_timeout_s
-        while time.monotonic() < deadline:
-            try:
-                waiting = self.ser.in_waiting
-                chunk = self.ser.read(waiting) if waiting else b""
-            except Exception as error:
-                self.stats.last_error = f"read: {error}"
-                break
-            if chunk:
-                self._rx += chunk
-                while b"\n" in self._rx:
-                    line, _, rest = bytes(self._rx).partition(b"\n")
-                    self._rx = bytearray(rest)
-                    fb = parse_feedback_line(line.strip())
-                    if fb is not None:
-                        with self._lock:
-                            self._feedback = fb
-                            g_deg = math.degrees(fb.gripper_rad)
-                            self._h_hold = 180.0 - g_deg if self.gripper_wire == "inverted" else g_deg
-                        self.stats.feedback_ok += 1
-                        rec = m3_recorder.active()
-                        if rec is not None:
-                            rec.log("fb", t_mono=fb.t_mono, arm=self.name, t_req=rec.rel(t_req),
-                                    q=m3_recorder.r(fb.q_rad), g=m3_recorder.r(fb.gripper_rad),
-                                    xyz_mm=m3_recorder.r(fb.xyz_mm, 2), extra=fb.extra)
-                        return
-            else:
-                time.sleep(0.001)
-        self.stats.feedback_missed += 1
+        if chunk:
+            self._rx += chunk
+            while b"\n" in self._rx:
+                line, _, rest = bytes(self._rx).partition(b"\n")
+                self._rx = bytearray(rest)
+                fb = parse_feedback_line(line.strip())
+                if fb is not None:
+                    self._accept_feedback(fb)
         if len(self._rx) > 8192:
             self._rx.clear()
+
+    def _accept_feedback(self, fb: Feedback) -> None:
+        t_req, self._fb_requested = self._fb_requested, None
+        with self._lock:
+            self._feedback = fb
+            g_deg = math.degrees(fb.gripper_rad)
+            self._h_hold = 180.0 - g_deg if self.gripper_wire == "inverted" else g_deg
+        self.stats.feedback_ok += 1
+        rec = m3_recorder.active()
+        if rec is not None:
+            rec.log("fb", t_mono=fb.t_mono, arm=self.name,
+                    t_req=None if t_req is None else rec.rel(t_req),
+                    q=m3_recorder.r(fb.q_rad), g=m3_recorder.r(fb.gripper_rad),
+                    xyz_mm=m3_recorder.r(fb.xyz_mm, 2), extra=fb.extra)
 
     def _run(self) -> None:
         next_send = next_fb = time.monotonic()
@@ -243,7 +249,11 @@ class M3SerialLink:
                             if rec is not None:
                                 rec.log("cmd", arm=self.name, type="T121", src_t=rec.rel(target.stamp),
                                         h=m3_recorder.r(h, 2))
-            if now >= next_fb:
-                next_fb = now + self.feedback_period
-                self._poll_feedback()
+            self._read_feedback()
+            if self._fb_requested is not None and now - self._fb_requested > self.feedback_timeout_s:
+                self._fb_requested = None
+                self.stats.feedback_missed += 1
+            if self._fb_requested is None and now >= next_fb and self.feedback_period != float("inf"):
+                next_fb = max(next_fb + self.feedback_period, now)
+                self._request_feedback()
             time.sleep(0.001)

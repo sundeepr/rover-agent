@@ -1362,7 +1362,8 @@ def main():
     parser.add_argument("--left-arm-model", choices=sorted(ARM_PROFILES), default=None)
     g = parser.add_argument_group("RoArm-M3 VR teleop (used with --arm-model m3 / --*-arm-model m3)")
     g.add_argument("--m3-send-hz", type=float, default=30.0, help="joint command rate to the arm")
-    g.add_argument("--m3-feedback-hz", type=float, default=8.0, help="T:105 poll rate (0 = off)")
+    g.add_argument("--m3-feedback-hz", type=float, default=15.0,
+                   help="T:105 poll rate (0 = off); the arm answers in ~50 ms, so at most ~19")
     g.add_argument("--m3-spd", type=float, default=None, help="wire speed (default = SDK 500)")
     g.add_argument("--m3-acc", type=float, default=None, help="wire acceleration (default = SDK 50)")
     g.add_argument("--m3-angle-format", choices=["float", "round", "int"], default="float",
