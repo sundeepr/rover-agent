@@ -34,6 +34,7 @@ Usage
 
 import base64
 import logging
+import os
 import threading
 import time
 
@@ -195,8 +196,11 @@ class WebSocketFrameSource(FrameSource):
 # ── RTSP camera ───────────────────────────────────────────────────────────────
 
 # Low-latency FFmpeg options for RTSP — set as env var before VideoCapture
+# RTSP_TRANSPORT=udp avoids TCP head-of-line blocking on Wi-Fi (stalls that grow into delay);
+# the cost is occasional glitches from lost packets. Default stays tcp.
+_RTSP_TRANSPORT = os.environ.get("RTSP_TRANSPORT", "tcp")
 _RTSP_FFMPEG_OPTS = (
-    "rtsp_transport;tcp"
+    f"rtsp_transport;{_RTSP_TRANSPORT}"
     "|timeout;5000000"
     "|fflags;nobuffer"
     "|flags;low_delay"

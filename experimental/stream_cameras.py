@@ -65,9 +65,22 @@ def build_pipeline(device, a):
         src = (f"v4l2src device={device} do-timestamp=true ! "
                f"video/x-raw,format=YUY2,width={a.width},height={a.height},"
                f"framerate={a.fps}/1")
-    return (f"( {src} ! videoconvert ! video/x-raw,format=I420 ! "
-            f"x264enc tune=zerolatency speed-preset=ultrafast "
-            f"bitrate={a.bitrate} key-int-max={a.fps} ! "
+    # A small leaky queue: if the encoder or network falls behind, drop the OLDEST frames
+    # instead of letting them pile up (a backlog is what shows up as seconds of delay).
+    drop = "queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream"
+    if a.encoder == "nvenc":
+        # Jetson hardware encoder: keeps the CPU free, so frames are not delayed by load.
+        enc = (f"videoconvert ! video/x-raw,format=NV12 ! nvvidconv ! "
+               f"video/x-raw(memory:NVMM),format=NV12 ! "
+               f"nvv4l2h264enc bitrate={a.bitrate * 1000} preset-level=1 maxperf-enable=1 "
+               f"insert-sps-pps=true idrinterval={a.fps} ! ")
+    else:
+        # vbv-buf-capacity: the default (600 ms) lets the rate control buffer bursts that
+        # then arrive late; 100 ms keeps the stream close to real time.
+        enc = (f"videoconvert ! video/x-raw,format=I420 ! "
+               f"x264enc tune=zerolatency speed-preset=ultrafast bframes=0 "
+               f"bitrate={a.bitrate} vbv-buf-capacity=100 key-int-max={a.fps} ! ")
+    return (f"( {src} ! {drop} ! {enc}"
             f"h264parse ! rtph264pay name=pay0 pt=96 config-interval=1 )")
 
 
@@ -90,6 +103,10 @@ def main():
     p.add_argument("--bitrate", type=int, default=2000, help="kbit/s per camera")
     p.add_argument("--format", choices=["mjpeg", "yuyv"], default="mjpeg",
                    help="camera capture format (mjpeg supports higher res/fps)")
+    p.add_argument("--encoder", choices=["x264", "nvenc"], default="x264",
+                   help="x264 = CPU (default); nvenc = Jetson hardware encoder (nvv4l2h264enc)")
+    p.add_argument("--latency-ms", type=int, default=0,
+                   help="RTSP server-side jitter buffer in ms (GStreamer default 200)")
     a = p.parse_args()
 
     Gst.init(None)
@@ -107,6 +124,7 @@ def main():
         factory = GstRtspServer.RTSPMediaFactory()
         factory.set_launch(build_pipeline(dev, a))
         factory.set_shared(True)   # multiple clients share one camera pipeline
+        factory.set_latency(a.latency_ms)
         mounts.add_factory(f"/cam{i}", factory)
         print(f"  {dev}  ->  rtsp://{ip}:{a.port}/cam{i}")
 
