@@ -101,6 +101,8 @@ class M3TeleopConfig:
     pose_filter_alpha: float = 0.6            # 1.0 = no filtering
     stale_s: float = 0.25                     # no message for this long -> hold and re-anchor
     home_ramp_s: float = 2.5
+    joint_speed_cap_rad_s: float = math.radians(30.0)   # external joint goals only (replay/policy)
+    joint_goal_timeout_s: float = 0.5                   # no new goal for this long -> hold
     # Gripper wire angles (degrees, firmware convention) for open and closed. Unknown for
     # your gripper until measured, so the gripper is left alone while these are None.
     gripper_open_wire_deg: float | None = None
@@ -156,6 +158,7 @@ class M3ArmTeleop:
         self._last_sent_grip: float | None = None
         self._pos_goal: np.ndarray | None = None             # legacy position-only goal (m)
         self.last_info: dict = {}
+        self._joint_goal: tuple[np.ndarray, float | None, float] | None = None  # (q_fw, closure, time)
 
     # ---- inputs (any thread) ------------------------------------------------------
     def on_message(self, msg: dict, now: float | None = None) -> None:
@@ -174,7 +177,8 @@ class M3ArmTeleop:
 
         Adopting them is not a command, so it does not mark the output as changed."""
         with self._lock:
-            if force or (not self._engaged and self._ramp is None and self._pos_goal is None):
+            if force or (not self._engaged and self._ramp is None and self._pos_goal is None
+                         and self._joint_goal is None):
                 self.q = self.kin.from_firmware(q_fw_rad)
                 self._last_sent_q = np.asarray(q_fw_rad, float).copy()
 
@@ -203,6 +207,32 @@ class M3ArmTeleop:
         """Legacy path: drive the tool point to an xyz goal (no orientation)."""
         with self._lock:
             self._pos_goal = None if pos_m_armbase is None else np.asarray(pos_m_armbase, float).copy()
+
+    def set_joint_goal(self, q_fw_rad, gripper_wire_deg: float | None = None) -> str:
+        """Joint-space goal (replay/policy). Returns "" if accepted, else why not.
+
+        The operator always wins: refused while the clutch is held or the arm is homing."""
+        with self._lock:
+            if self._engaged or self._ramp is not None:
+                return "operator is driving"
+            closure = None
+            lo, hi = self.cfg.gripper_open_wire_deg, self.cfg.gripper_closed_wire_deg
+            if gripper_wire_deg is not None and lo is not None and hi is not None and hi != lo:
+                closure = float(np.clip((gripper_wire_deg - lo) / (hi - lo), 0.0, 1.0))
+            self._pos_goal = None
+            self._joint_goal = (np.asarray(q_fw_rad, float).copy(), closure, time.monotonic())
+            return ""
+
+    def _step_joint_goal(self, now: float, dt: float) -> None:
+        q_fw, closure, stamp = self._joint_goal
+        if self._engaged or self._ramp is not None or now - stamp > self.cfg.joint_goal_timeout_s:
+            self._joint_goal = None
+            return
+        want = np.clip(self.kin.from_firmware(q_fw), self.kin.limits[:, 0], self.kin.limits[:, 1])
+        cap = self.cfg.joint_speed_cap_rad_s * dt
+        self.q = self.q + np.clip(want - self.q, -cap, cap)
+        if closure is not None:
+            self._gripper_closure = closure
 
     # ---- helpers ----------------------------------------------------------------
     def tool_pose(self) -> tuple[np.ndarray, np.ndarray]:
@@ -447,6 +477,9 @@ class M3ArmTeleop:
                 res = self.kin.step(self.q, self._pos_goal, None, dt_scale=dt_scale)
                 self.q = res.q
                 info.update(pos_err_mm=res.pos_error_m * 1000, at_limit=res.at_limit)
+
+            if self._joint_goal is not None:
+                self._step_joint_goal(now, dt)
 
             return self._output(info)
 

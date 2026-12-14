@@ -114,6 +114,24 @@ class M3Arm:
         if self.teleop is not None:
             self.teleop.set_gripper_closure(1.0 if closed else 0.0)
 
+    def set_joint_goal_deg(self, q_deg, gripper_deg: float | None = None) -> str:
+        if self.teleop is None:
+            return "arm not ready"
+        return self.teleop.set_joint_goal(np.radians(np.asarray(q_deg, float)), gripper_deg)
+
+    def joint_snapshot(self) -> dict:
+        """Last commanded (action) and last measured (observation) joints, degrees, 6 values each:
+        base, shoulder, elbow, wrist tilt, wrist roll, gripper. Times are time.monotonic()."""
+        cmd, fb = self.link.last_command(), self.link.feedback()
+        return {
+            "action_deg": None if cmd is None else [round(v, 3) for v in cmd[0] + [cmd[1]]],
+            "action_t": None if cmd is None else cmd[2],
+            "obs_deg": None if fb is None else
+                [round(float(v), 3) for v in np.degrees(np.append(fb.q_rad, fb.gripper_rad))],
+            "obs_t": None if fb is None else fb.t_mono,
+            "engaged": bool(self.teleop and self.teleop._engaged),
+        }
+
     @property
     def edge_debug(self) -> dict:
         return dict(self.teleop.edge_debug) if self.teleop else {}

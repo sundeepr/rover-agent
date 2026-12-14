@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+import m3_joint_port
 import m3_recorder
 from m3_arm import M3Arm, M3ArmOptions
 from m3_kinematics import IkConfig
@@ -1415,6 +1416,11 @@ def main():
         default=Path("logs/roarm_socket_commands.jsonl"),
         help="append every received command to this JSONL file",
     )
+    parser.add_argument("--joint-port", type=int, default=0,
+                        help="localhost port publishing joint state for recording (0 = off)")
+    parser.add_argument("--joint-hz", type=float, default=30.0, help="joint state publish rate")
+    parser.add_argument("--joint-commands", action="store_true",
+                        help="LIVE: move the arms from joint targets on --joint-port (replay/policy)")
     parser.add_argument("--cert", type=str, default=None)
     parser.add_argument("--key", type=str, default=None)
     args = parser.parse_args()
@@ -1515,26 +1521,21 @@ def main():
         ).connect()
         rover_ctrl = rover_context.__enter__()
 
-    try:
+    async def serve_all():
         if args.socket_type == "raw":
-            asyncio.run(run_raw(
-                LISTEN_HOST,
-                args.port,
-                serial_ports,
-                states,
-                rover_ctrl,
-                rover_state,
-            ))
+            main_server = run_raw(
+                LISTEN_HOST, args.port, serial_ports, states, rover_ctrl, rover_state)
         else:
-            asyncio.run(run_ws(
-                LISTEN_HOST,
-                args.port,
-                serial_ports,
-                states,
-                rover_ctrl,
-                rover_state,
-                ssl_ctx,
-            ))
+            main_server = run_ws(
+                LISTEN_HOST, args.port, serial_ports, states, rover_ctrl, rover_state, ssl_ctx)
+        if args.joint_port:
+            await asyncio.gather(main_server, m3_joint_port.serve(
+                args.joint_port, states, args.joint_hz, args.joint_commands))
+        else:
+            await main_server
+
+    try:
+        asyncio.run(serve_all())
     except KeyboardInterrupt:
         print("\nShutting down.")
         for name, state in states.items():

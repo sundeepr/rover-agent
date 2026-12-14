@@ -125,6 +125,7 @@ class M3SerialLink:
         self._target: _Target | None = None
         self._sent_stamp = -1.0
         self._feedback: Feedback | None = None
+        self._last_cmd: tuple[list[float], float, float] | None = None
         self._h_hold = 0.0            # last known gripper wire angle (deg), used when not commanded
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -157,6 +158,11 @@ class M3SerialLink:
     def feedback(self) -> Feedback | None:
         with self._lock:
             return self._feedback
+
+    def last_command(self) -> tuple[list[float], float, float] | None:
+        """(5 joint degrees, gripper wire degrees, monotonic time) last written to the arm."""
+        with self._lock:
+            return self._last_cmd
 
     # ---- thread -------------------------------------------------------------------
     def _write(self, payload: bytes) -> bool:
@@ -224,6 +230,8 @@ class M3SerialLink:
                     if self._write(encode_t122(q_deg, h, self.spd, self.acc, self.resolution)):
                         self.stats.commands_sent += 1
                         self._sent_stamp = target.stamp
+                        with self._lock:
+                            self._last_cmd = ([float(v) for v in q_deg], float(h), t_w)
                         rec = m3_recorder.active()
                         if rec is not None:
                             rec.log("cmd", t_mono=t_w, arm=self.name, type="T122",
