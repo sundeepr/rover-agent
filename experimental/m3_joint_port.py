@@ -4,7 +4,7 @@ For the dataset recorder, replay and policy eval. Bound to 127.0.0.1 only; the h
 unchanged. JSON lines.
 
 Out, at `hz`:  {"type":"joint_state","t":mono,"wall":unix,"arms":{"left":{...},"right":{...}}}
-               (per arm: see M3Arm.joint_snapshot)
+               (per arm: see M3Arm.joint_snapshot; includes servo load and supply voltage)
 In:            {"type":"joint_target","arm":"left","q_deg":[b,s,e,t,r],"gripper_deg":h}
                -> {"type":"joint_target_rejected","arm":..,"reason":..} when not applied
 Targets are applied only if the server was started with --joint-commands. Send them

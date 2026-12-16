@@ -119,6 +119,24 @@ class M3Arm:
             return "arm not ready"
         return self.teleop.set_joint_goal(np.radians(np.asarray(q_deg, float)), gripper_deg)
 
+    @staticmethod
+    def telemetry(fb) -> dict | None:
+        """What stock firmware sends besides positions. `load_pct` is the servo's drive effort
+        (signed, percent of maximum), not a current or temperature: the firmware sends neither.
+        The shoulder value is the driving servo minus the driven one, and stock firmware does not
+        re-read the driven servo while running, so treat it as approximate."""
+        extra = None if fb is None else fb.extra
+        if not extra:
+            return None
+        joints = (("base", "B"), ("shoulder", "S"), ("elbow", "E"),
+                  ("wrist_tilt", "T"), ("wrist_roll", "R"), ("gripper", "G"))
+        volts = extra.get("v")
+        return {
+            "load_pct": {n: extra[f"t{k}"] / 10.0 for n, k in joints if f"t{k}" in extra},
+            "torque_on": {n: bool(extra[f"torswitch{k}"]) for n, k in joints if f"torswitch{k}" in extra},
+            "supply_v": None if volts is None else volts / 100.0,
+        }
+
     def joint_snapshot(self) -> dict:
         """Last commanded (action) and last measured (observation) joints, degrees, 6 values each:
         base, shoulder, elbow, wrist tilt, wrist roll, gripper. Times are time.monotonic()."""
@@ -129,6 +147,7 @@ class M3Arm:
             "obs_deg": None if fb is None else
                 [round(float(v), 3) for v in np.degrees(np.append(fb.q_rad, fb.gripper_rad))],
             "obs_t": None if fb is None else fb.t_mono,
+            "telemetry": self.telemetry(fb),  # from the same reply as obs_deg
             "engaged": bool(self.teleop and self.teleop._engaged),
         }
 
