@@ -47,9 +47,10 @@ DEFAULT_LIMITS_RAD = np.array([
     [-105.0 * _DEG, 105.0 * _DEG],    # wrist roll
 ])
 
-# Home pose: folded. Upper arm pointing back (shoulder -90 deg), forearm folded forward over
-# it (elbow 180 deg), base, wrist tilt and roll 0. (The SDK's move_init pose is 0, 0, 90, 0, 0.)
-HOME_Q_RAD = np.array([0.0, -math.pi / 2.0, math.pi, 0.0, 0.0])
+# Home pose: upright "L". Upper arm straight up (shoulder 0), forearm level and pointing forward
+# (elbow 90 deg), base, wrist tilt and roll 0. Same as the SDK's move_init pose. It replaced the
+# folded pose (shoulder -90, elbow 180), where the elbow and tilt servos ran at a high load.
+HOME_Q_RAD = np.array([0.0, 0.0, math.pi / 2.0, 0.0, 0.0])
 
 # Kinematic tree from the sim MJCF (metres, wxyz quaternions), no geometry.
 _MJCF = """
