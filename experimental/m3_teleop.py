@@ -151,7 +151,7 @@ class M3ArmTeleop:
         self._block_count = 0
         self.edge_debug: dict = {}
         self._home_prev = False
-        self._ramp: tuple[np.ndarray, float] | None = None   # (start q, start time)
+        self._ramp: tuple[np.ndarray, float, float] | None = None   # (start q, start time, seconds)
         self._stale = False
         self._gripper_closure = 0.0
         self._last_sent_q: np.ndarray | None = None
@@ -191,10 +191,11 @@ class M3ArmTeleop:
                 self._meas_speed = float(np.linalg.norm(q - self._q_meas)) / (t_mono - self._q_meas_time)
             self._q_meas, self._q_meas_time = q, t_mono
 
-    def request_home(self, now: float | None = None) -> None:
+    def request_home(self, now: float | None = None, duration_s: float | None = None) -> None:
         """Start the go-home ramp (also used by the legacy 'recenter' message)."""
         with self._lock:
-            self._ramp = (self.q.copy(), time.monotonic() if now is None else now)
+            self._ramp = (self.q.copy(), time.monotonic() if now is None else now,
+                          self.cfg.home_ramp_s if duration_s is None else duration_s)
             self._pos_goal = None
             self._pos_f = self._quat_f = None
 
@@ -384,8 +385,8 @@ class M3ArmTeleop:
 
             # Go-home ramp owns the joints while it runs.
             if self._ramp is not None:
-                q0, t0 = self._ramp
-                s = min((now - t0) / self.cfg.home_ramp_s, 1.0)
+                q0, t0, duration = self._ramp
+                s = min((now - t0) / duration, 1.0)
                 s = s * s * (3 - 2 * s)  # smoothstep
                 self.q = q0 + s * (self.kin.from_firmware(HOME_Q_RAD) - q0)
                 if s >= 1.0:
@@ -411,7 +412,7 @@ class M3ArmTeleop:
 
                 home = bool(msg.get("home", False))
                 if home and not self._home_prev:
-                    self._ramp = (self.q.copy(), now)
+                    self._ramp = (self.q.copy(), now, self.cfg.home_ramp_s)
                     self._home_prev = home
                     self._pos_f = self._quat_f = None
                     return self._output({"ramp": 0.0})

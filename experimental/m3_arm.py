@@ -37,6 +37,8 @@ class M3ArmOptions:
     gripper_wire: str = "same"         # "same" | "inverted"; see m3_link.M3SerialLink
     startup_feedback_timeout_s: float = 3.0
     resync_after_idle_s: float = 0.5   # adopt real joint angles only after the arm settled
+    home_on_start: bool = False        # move to the home pose as soon as the arm is connected
+    home_on_start_s: float = 5.0       # slower than the headset's home: the arm may start anywhere
 
 
 class M3Arm:
@@ -74,6 +76,9 @@ class M3Arm:
         model_xyz, _ = self.teleop.tool_pose()
         self.home_xyz_mm = fb.xyz_mm.copy() if fb.xyz_mm is not None else self._fw_from_model(self.teleop.q) * 1000.0
         self._last_fb_stamp = fb.t_mono
+        if self.opts.home_on_start:
+            print(f"[m3] {self.name}: MOVING to the home pose over {self.opts.home_on_start_s:g} s")
+            self.teleop.request_home(duration_s=self.opts.home_on_start_s)
         self._thread = threading.Thread(target=self._run, name=f"m3-arm-{self.name}", daemon=True)
         self._thread.start()
 

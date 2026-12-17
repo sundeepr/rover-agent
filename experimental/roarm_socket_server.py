@@ -1364,6 +1364,8 @@ def main():
     g.add_argument("--m3-send-hz", type=float, default=30.0, help="joint command rate to the arm")
     g.add_argument("--m3-feedback-hz", type=float, default=15.0,
                    help="T:105 poll rate (0 = off); the arm answers in ~50 ms, so at most ~19")
+    g.add_argument("--m3-no-home-on-start", action="store_true",
+                   help="leave the arms where they are at startup (default: they move to the home pose)")
     g.add_argument("--m3-spd", type=float, default=None, help="wire speed (default = SDK 500)")
     g.add_argument("--m3-acc", type=float, default=None, help="wire acceleration (default = SDK 50)")
     g.add_argument("--m3-angle-format", choices=["float", "round", "int"], default="float",
@@ -1498,6 +1500,7 @@ def main():
                         gripper_closed_wire_deg=gripper_angles(name)[1]),
                     M3ArmOptions(
                         send_hz=args.m3_send_hz, feedback_hz=args.m3_feedback_hz,
+                        home_on_start=not args.m3_no_home_on_start,
                         spd=args.m3_spd if args.m3_spd is not None else DEFAULT_SPD_WIRE,
                         acc=args.m3_acc if args.m3_acc is not None else DEFAULT_ACC_WIRE,
                         resolution=args.m3_angle_format, gripper_wire=args.m3_gripper_wire))

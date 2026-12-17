@@ -48,8 +48,8 @@ DEFAULT_LIMITS_RAD = np.array([
 ])
 
 # Home pose: folded. Upper arm pointing back (shoulder -90 deg), forearm folded forward over
-# it (elbow 180 deg), wrist tilt -30 deg (gripper tipped up), base and roll 0. (The SDK's move_init pose is 0, 0, 90, 0, 0.)
-HOME_Q_RAD = np.array([0.0, -math.pi / 2.0, math.pi, math.radians(-30.0), 0.0])
+# it (elbow 180 deg), base, wrist tilt and roll 0. (The SDK's move_init pose is 0, 0, 90, 0, 0.)
+HOME_Q_RAD = np.array([0.0, -math.pi / 2.0, math.pi, 0.0, 0.0])
 
 # Kinematic tree from the sim MJCF (metres, wxyz quaternions), no geometry.
 _MJCF = """
