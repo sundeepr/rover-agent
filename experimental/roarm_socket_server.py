@@ -1102,11 +1102,12 @@ def relay_command(
             state.m3.on_quest_pose(payload)
             pressed = bool(payload.get("approach", False))
             if pressed and not APPROACH_PRESSED.get(arm_name) and APPROACH is not None:
-                print(f"[approach] button pressed ({arm_name})")
-                if APPROACH.enabled and APPROACH.trigger() is None:
-                    print("[approach] ignored (already moving)")
-                elif not APPROACH.enabled:
-                    print("[approach] ignored: server not started with --approach")
+                if time.monotonic() - APPROACH.last_trigger > 1.0:      # the other hand's copy of one press
+                    print(f"[approach] button pressed ({arm_name})")
+                    if not APPROACH.enabled:
+                        print("[approach] ignored: server not started with --approach")
+                    elif APPROACH.trigger() is None:
+                        print("[approach] ignored (already moving)")
             APPROACH_PRESSED[arm_name] = pressed
     else:
         print(f"[!] unsupported payload type from {addr}: {payload_type!r}")

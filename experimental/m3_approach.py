@@ -201,7 +201,10 @@ class ApproachController:
 
     # ---- inputs ---------------------------------------------------------------
     def set_target(self, x_mm: float, y_mm: float) -> None:
-        self.target = (float(x_mm), float(y_mm), time.monotonic())
+        now = time.monotonic()
+        if self.target is None or now - self.target[2] > 5.0:   # first report, or after a gap
+            print(f"[approach] detector reporting a tomato at ({float(x_mm):.0f}, {float(y_mm):.0f}) mm")
+        self.target = (float(x_mm), float(y_mm), now)
 
     def trigger(self, dry_run: bool = False) -> asyncio.Task | None:
         """Start an approach (button edge). Ignored while one is running or just started, and a
@@ -234,8 +237,13 @@ class ApproachController:
         arms = {a: self._arm(a) for a in ARMS}
         if any(m is None or m.teleop is None for m in arms.values()):
             return fail("both M3 arms must be connected")
-        if self.target is None or time.monotonic() - self.target[2] > self.cfg.max_target_age_s:
-            return fail("no fresh tomato position from the detector")
+        if self.target is None:
+            return fail("no tomato position from the detector yet (is it running, calibrated, steady, and "
+                        "connected to this server's joint port?)")
+        age = time.monotonic() - self.target[2]
+        if age > self.cfg.max_target_age_s:
+            return fail(f"the detector's last tomato position is {age:.0f} s old: it lost the tomato or "
+                        "stopped sending (steady detection needed)")
         tomato = self.target[:2]
         q_now = {}
         for a, m in arms.items():
