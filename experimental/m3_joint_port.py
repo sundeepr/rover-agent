@@ -7,6 +7,9 @@ Out, at `hz`:  {"type":"joint_state","t":mono,"wall":unix,"arms":{"left":{...},"
                (per arm: see M3Arm.joint_snapshot; includes servo load and supply voltage)
 In:            {"type":"joint_target","arm":"left","q_deg":[b,s,e,t,r],"gripper_deg":h}
                -> {"type":"joint_target_rejected","arm":..,"reason":..} when not applied
+               {"type":"tomato_position","x_mm":..,"y_mm":..}   table frame, see m3_approach.py
+               {"type":"approach","dry_run":true}  plan only; replies {"type":"approach_result",...}
+                 (a live approach, dry_run false, also works but only with --approach)
 Targets are applied only if the server was started with --joint-commands. Send them
 continuously: the arm holds if none arrives for 0.5 s.
 """
@@ -38,7 +41,19 @@ def _apply(payload: dict, states: dict, commands: bool) -> str:
     return state.m3.set_joint_goal_deg(q, h)
 
 
-async def serve(port: int, states: dict, hz: float = 30.0, commands: bool = False) -> None:
+async def _approach(controller, payload: dict, writer) -> None:
+    dry_run = bool(payload.get("dry_run", True))
+    task = controller.trigger(dry_run)
+    if task is None:
+        result = {"ok": False, "message": "not started: busy, just started, or live approach not enabled (--approach)"}
+    else:
+        result = await task
+    if not writer.is_closing():
+        writer.write((json.dumps(dict(result, type="approach_result")) + "\n").encode())
+
+
+async def serve(port: int, states: dict, hz: float = 30.0, commands: bool = False,
+                approach=None) -> None:
     async def publish(writer):
         while not writer.is_closing():
             row = {"type": "joint_state", "t": time.monotonic(), "wall": time.time(),
@@ -56,6 +71,12 @@ async def serve(port: int, states: dict, hz: float = 30.0, commands: bool = Fals
             while (line := await reader.readline()) and not writer.is_closing():
                 try:
                     payload = json.loads(line)
+                    if approach is not None and payload.get("type") in ("tomato_position", "approach"):
+                        if payload["type"] == "tomato_position":
+                            approach.set_target(payload["x_mm"], payload["y_mm"])
+                        else:
+                            asyncio.create_task(_approach(approach, payload, writer))
+                        continue
                     reason = _apply(payload, states, commands)
                 except (ValueError, AttributeError, TypeError):
                     payload, reason = {}, "invalid JSON message"

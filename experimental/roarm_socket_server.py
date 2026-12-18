@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+import m3_approach
 import m3_joint_port
 import m3_recorder
 from m3_arm import M3Arm, M3ArmOptions
@@ -56,6 +57,8 @@ BAUD_RATE = 115200
 LISTEN_HOST = "0.0.0.0"
 LISTEN_PORT = 9876
 VERBOSE_STREAM_LOGS = False
+APPROACH = None            # m3_approach.ApproachController, set in main()
+APPROACH_PRESSED: dict = {}
 
 GRIPPER_OPEN_RAD = 2.715
 GRIPPER_CLOSED_RAD = math.pi
@@ -1096,6 +1099,14 @@ def relay_command(
             print(f"[!] quest_pose needs an m3 arm; {arm_name!r} is {state.profile.name}")
         else:
             state.m3.on_quest_pose(payload)
+            pressed = bool(payload.get("approach", False))
+            if pressed and not APPROACH_PRESSED.get(arm_name) and APPROACH is not None:
+                print(f"[approach] button pressed ({arm_name})")
+                if APPROACH.enabled and APPROACH.trigger() is None:
+                    print("[approach] ignored (already moving)")
+                elif not APPROACH.enabled:
+                    print("[approach] ignored: server not started with --approach")
+            APPROACH_PRESSED[arm_name] = pressed
     else:
         print(f"[!] unsupported payload type from {addr}: {payload_type!r}")
 
@@ -1364,6 +1375,13 @@ def main():
     g.add_argument("--m3-send-hz", type=float, default=30.0, help="joint command rate to the arm")
     g.add_argument("--m3-feedback-hz", type=float, default=15.0,
                    help="T:105 poll rate (0 = off); the arm answers in ~50 ms, so at most ~19")
+    g.add_argument("--approach", action="store_true",
+                   help="let the headset's approach buttons (right B + left Y together) move both arms "
+                        "above the tomato the detector reports. Needs --joint-port and two M3 arms")
+    g.add_argument("--approach-spacing-mm", type=float, default=390.0, help="base to base distance")
+    g.add_argument("--approach-hover-mm", type=float, default=100.0, help="tool tip height above the tomato")
+    g.add_argument("--approach-side-mm", type=float, default=50.0,
+                   help="each arm stops this far to its own side of the tomato")
     g.add_argument("--m3-no-home-on-start", action="store_true",
                    help="leave the arms where they are at startup (default: they move to the home pose)")
     g.add_argument("--m3-spd", type=float, default=None, help="wire speed (default = SDK 500)")
@@ -1525,6 +1543,16 @@ def main():
         ).connect()
         rover_ctrl = rover_context.__enter__()
 
+    global APPROACH
+    if all(name in states and states[name].m3 is not None for name in ("left", "right")):
+        APPROACH = m3_approach.ApproachController(states, m3_approach.ApproachConfig(
+            spacing_mm=args.approach_spacing_mm, hover_mm=args.approach_hover_mm,
+            side_mm=args.approach_side_mm))
+        APPROACH.enabled = args.approach
+        print(f"[approach] {'ENABLED: buttons will move both arms' if args.approach else 'planning only (dry runs); start with --approach to move'}")
+    elif args.approach:
+        print("[!] --approach needs both the left and the right M3 arm; it is off")
+
     async def serve_all():
         if args.socket_type == "raw":
             main_server = run_raw(
@@ -1534,7 +1562,7 @@ def main():
                 LISTEN_HOST, args.port, serial_ports, states, rover_ctrl, rover_state, ssl_ctx)
         if args.joint_port:
             await asyncio.gather(main_server, m3_joint_port.serve(
-                args.joint_port, states, args.joint_hz, args.joint_commands))
+                args.joint_port, states, args.joint_hz, args.joint_commands, APPROACH))
         else:
             await main_server
 

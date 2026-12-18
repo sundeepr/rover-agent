@@ -1,0 +1,247 @@
+"""Move both RoArm-M3 arms to hover over a spot on the table, on a headset button press.
+
+A separate process (the tomato detector in roarm-imitation-learning) tells the server where the
+tomato is, in table coordinates. When the operator presses the approach buttons, each arm moves
+to a point above the tomato, gripper pointing down, and stops. The operator then takes over with
+the clutch as usual (a clutch squeeze also aborts the move).
+
+Table frame, millimetres: origin on the table midway between the two arm bases, x forward (the
+way the arms face), y left, z up. Both arms face +x, `spacing_mm` apart (left at +y).
+
+What it checks before moving (all with the server's own arm model):
+  * the spot is reachable by BOTH arms with the gripper within `max_tilt_deg` of straight down,
+  * the joint-space path stays above `min_height_mm` (tool tip and wrist) and the two arms'
+    tips and wrists stay `min_gap_mm` apart,
+and refuses otherwise. It does NOT check for objects on the table: the operator watches the move.
+
+Joint goals go through M3ArmTeleop.set_joint_goal, so the existing joint speed cap applies and any
+clutch squeeze wins.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import time
+from dataclasses import dataclass, field
+
+import mujoco
+import numpy as np
+
+from m3_kinematics import HOME_Q_RAD, M3Kinematics
+
+ARMS = ("left", "right")
+DEG = math.pi / 180.0
+
+# Tool frame at the arm's zero pose: y axis is the way the gripper points. "Straight down" with the
+# gripper's x axis along the arm's left: columns x=(0,1,0) y=(0,0,-1) z=(-1,0,0).
+_DOWN = np.column_stack(((0.0, 1.0, 0.0), (0.0, 0.0, -1.0), (-1.0, 0.0, 0.0)))
+
+
+@dataclass
+class ApproachConfig:
+    spacing_mm: float = 390.0       # base to base
+    hover_mm: float = 100.0         # tool tip height above the tomato's centre
+    side_mm: float = 50.0           # each arm stops this far to its own side of the tomato
+    tomato_z_mm: float = 25.0       # tomato centre above the table
+    min_height_mm: float = 30.0     # lowest the tool tip or wrist may be on the way
+    min_gap_mm: float = 80.0        # closest the two arms' tips (or wrists) may come
+    max_tilt_deg: float = 10.0      # gripper may be this far from straight down at the end
+    max_target_age_s: float = 2.0   # detector report must be this fresh
+    speed_fraction: float = 0.6     # average speed as a fraction of the joint cap
+    min_leg_s: float = 1.5
+    seeds: tuple = field(default_factory=lambda: tuple(
+        (s, e, t) for s in (-20, 20, 50, -60) for e in (80, 40, 120) for t in (45, 0, 80)))
+
+
+@dataclass
+class Plan:
+    ok: bool
+    reason: str = ""
+    legs: list = field(default_factory=list)       # [(q_start{arm}, q_end{arm}, seconds)], radians
+    end_tool_mm: dict = field(default_factory=dict)  # arm -> tool tip in the table frame
+    tilt_deg: dict = field(default_factory=dict)
+    total_s: float = 0.0
+
+
+def base_offset_mm(arm: str, cfg: ApproachConfig) -> np.ndarray:
+    return np.array([0.0, cfg.spacing_mm / 2 if arm == "left" else -cfg.spacing_mm / 2, 0.0])
+
+
+def smoothstep(s: float) -> float:
+    s = min(max(s, 0.0), 1.0)
+    return s * s * (3 - 2 * s)
+
+
+def _tilt_from_down_deg(kin: M3Kinematics, q) -> float:
+    _, rot = kin.fk_matrix(q)
+    return math.degrees(math.acos(float(np.clip(-rot[2, 1], -1.0, 1.0))))
+
+
+def solve_hover(kin: M3Kinematics, target_arm_mm, cfg: ApproachConfig):
+    """Joint angles (sim convention, rad) putting the tool tip at target_arm_mm (arm base frame),
+    gripper pointing down, or (None, reason)."""
+    x, y, z = target_arm_mm
+    if math.hypot(x, y) < 100.0:
+        return None, "too close to the arm base"
+    yaw = math.atan2(y, x)
+    c, s = math.cos(yaw), math.sin(yaw)
+    rot = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]) @ _DOWN
+    quat = np.zeros(4)
+    mujoco.mju_mat2Quat(quat, rot.flatten())
+    goal = np.asarray(target_arm_mm, float) / 1000.0
+    best = None
+    for sh, el, tilt in cfg.seeds:
+        q0 = np.array([yaw, sh * DEG, el * DEG, tilt * DEG, 0.0])
+        result = kin.solve(q0, goal, quat, iters=300, tol_m=5e-4)
+        err_mm = result.pos_error_m * 1000.0
+        tilt_err = _tilt_from_down_deg(kin, result.q)
+        score = err_mm + tilt_err
+        if best is None or score < best[0]:
+            best = (score, result, err_mm, tilt_err)
+        if err_mm < 1.0 and tilt_err < 3.0 and not result.at_limit:
+            break
+    _, result, err_mm, tilt_err = best
+    if err_mm > 3.0:
+        return None, f"out of reach ({err_mm:.0f} mm short)"
+    if tilt_err > cfg.max_tilt_deg or result.at_limit:
+        return None, f"cannot point the gripper down there (off by {tilt_err:.0f} deg)"
+    return result.q, ""
+
+
+def _check_path(kin: M3Kinematics, legs, cfg: ApproachConfig) -> str:
+    """"" if every sampled pose is clear, else why not. Joint-space interpolation, both arms at once."""
+    for q_start, q_end, _seconds in legs:
+        for s in np.linspace(0.0, 1.0, 21):
+            tips, wrists = {}, {}
+            for arm in ARMS:
+                q = q_start[arm] + s * (q_end[arm] - q_start[arm])
+                tip, _ = kin.fk(q)
+                tips[arm] = tip * 1000.0 + base_offset_mm(arm, cfg)
+                wrists[arm] = kin.wrist_pos(q) * 1000.0 + base_offset_mm(arm, cfg)
+                low = min(tips[arm][2], wrists[arm][2])
+                if low < cfg.min_height_mm:
+                    return f"{arm} arm would go down to {low:.0f} mm on the way"
+            for what, points in (("grippers", tips), ("wrists", wrists)):
+                gap = float(np.linalg.norm(points["left"] - points["right"]))
+                if gap < cfg.min_gap_mm:
+                    return f"the {what} would come within {gap:.0f} mm of each other"
+    return ""
+
+
+def _leg_seconds(q_start, q_end, cfg: ApproachConfig, cap_rad_s: float) -> float:
+    worst = max(float(np.max(np.abs(q_end[a] - q_start[a]))) for a in ARMS)
+    return max(cfg.min_leg_s, worst / (cap_rad_s * cfg.speed_fraction))
+
+
+def plan_approach(kin: M3Kinematics, q_now: dict, tomato_mm, cfg: ApproachConfig,
+                  cap_rad_s: float = 30.0 * DEG) -> Plan:
+    """q_now: arm -> 5 joint angles (sim convention, rad). tomato_mm: x, y in the table frame."""
+    tx, ty = float(tomato_mm[0]), float(tomato_mm[1])
+    z = cfg.tomato_z_mm + cfg.hover_mm
+    q_hover, end_tool, tilt = {}, {}, {}
+    for arm in ARMS:
+        world = np.array([tx, ty + (cfg.side_mm if arm == "left" else -cfg.side_mm), z])
+        target = world - base_offset_mm(arm, cfg)
+        q, why = solve_hover(kin, target, cfg)
+        if q is None:
+            return Plan(False, f"{arm} arm: {why} (target {target[0]:.0f}, {target[1]:.0f}, {target[2]:.0f} mm in its frame)")
+        q_hover[arm], end_tool[arm], tilt[arm] = q, world, _tilt_from_down_deg(kin, q)
+
+    q_start = {a: np.asarray(q_now[a], float) for a in ARMS}
+    candidates = [[(q_start, q_hover)]]
+    # Via an upright pose, for when going straight would dip: lift first, then come down.
+    q_up = {a: np.array([q_hover[a][0], 0.0, 90.0 * DEG, 30.0 * DEG, 0.0]) for a in ARMS}
+    candidates.append([(q_start, q_up), (q_up, q_hover)])
+    problem = ""
+    for steps in candidates:
+        legs = [(a, b, _leg_seconds(a, b, cfg, cap_rad_s)) for a, b in steps]
+        problem = _check_path(kin, legs, cfg)
+        if not problem:
+            return Plan(True, "", legs, end_tool, tilt, sum(t for _, _, t in legs))
+    return Plan(False, f"path not clear: {problem}")
+
+
+class ApproachController:
+    """Holds the latest tomato report and runs one approach at a time."""
+
+    def __init__(self, states: dict, cfg: ApproachConfig | None = None):
+        self.states = states
+        self.cfg = cfg or ApproachConfig()
+        self.kin = M3Kinematics()          # planning only; the arms have their own instances
+        self.target: tuple[float, float, float] | None = None  # x, y, monotonic time
+        self.busy = False
+        self.enabled = False               # live moves (button or joint port); set by --approach
+        self.last_trigger = 0.0
+
+    # ---- inputs ---------------------------------------------------------------
+    def set_target(self, x_mm: float, y_mm: float) -> None:
+        self.target = (float(x_mm), float(y_mm), time.monotonic())
+
+    def trigger(self, dry_run: bool = False) -> asyncio.Task | None:
+        """Start an approach (button edge). Ignored while one is running or just started, and a
+        live one is ignored unless the server was started with --approach."""
+        now = time.monotonic()
+        if self.busy or (not dry_run and (now - self.last_trigger < 2.0 or not self.enabled)):
+            return None
+        if not dry_run:
+            self.last_trigger = now
+        return asyncio.get_running_loop().create_task(self.run(dry_run))
+
+    # ---- the move ---------------------------------------------------------------
+    def _arm(self, name):
+        state = self.states.get(name)
+        return None if state is None else state.m3
+
+    async def run(self, dry_run: bool = False) -> dict:
+        self.busy = True
+        try:
+            result = await self._run(dry_run)
+        finally:
+            self.busy = False
+        print(f"[approach] {result['message']}")
+        return result
+
+    async def _run(self, dry_run: bool) -> dict:
+        def fail(message):
+            return {"ok": False, "message": message}
+
+        arms = {a: self._arm(a) for a in ARMS}
+        if any(m is None or m.teleop is None for m in arms.values()):
+            return fail("both M3 arms must be connected")
+        if self.target is None or time.monotonic() - self.target[2] > self.cfg.max_target_age_s:
+            return fail("no fresh tomato position from the detector")
+        tomato = self.target[:2]
+        q_now = {}
+        for a, m in arms.items():
+            with m.teleop._lock:
+                if m.teleop._engaged or m.teleop._ramp is not None:
+                    return fail(f"the {a} arm is being driven (clutch held, or homing)")
+                q_now[a] = m.teleop.q.copy()
+
+        cap = arms["left"].teleop.cfg.joint_speed_cap_rad_s
+        loop = asyncio.get_running_loop()
+        plan = await loop.run_in_executor(None, plan_approach, self.kin, q_now, tomato, self.cfg, cap)
+        if not plan.ok:
+            return fail(f"not moving: {plan.reason}")
+        summary = (f"tomato at ({tomato[0]:.0f}, {tomato[1]:.0f}) mm; grippers to "
+                   + ", ".join(f"{a} ({p[0]:.0f}, {p[1]:.0f}, {p[2]:.0f})" for a, p in plan.end_tool_mm.items())
+                   + f"; {plan.total_s:.1f} s")
+        if dry_run:
+            return {"ok": True, "dry_run": True, "message": "DRY RUN, nothing moved: " + summary}
+
+        print(f"[approach] MOVING: {summary}")
+        open_deg = arms["left"].teleop.cfg.gripper_open_wire_deg
+        for q_start, q_end, seconds in plan.legs:
+            started = time.monotonic()
+            while True:
+                s = smoothstep((time.monotonic() - started) / seconds)
+                for a, m in arms.items():
+                    q = q_start[a] + s * (q_end[a] - q_start[a])
+                    refused = m.set_joint_goal_deg(np.degrees(m.teleop.kin.to_firmware(q)), open_deg)
+                    if refused:
+                        return fail(f"stopped: {a} arm: {refused}")
+                if s >= 1.0:
+                    break
+                await asyncio.sleep(0.05)
+        return {"ok": True, "message": "arrived; the arms are yours (squeeze a trigger to take over)"}
