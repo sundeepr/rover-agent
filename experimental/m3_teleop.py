@@ -67,6 +67,7 @@ def rot_y(angle: float) -> np.ndarray:
 @dataclass
 class M3TeleopConfig:
     r_calib: list = field(default_factory=lambda: [row[:] for row in DEFAULT_R_CALIB])
+    home_q_rad: list | None = None      # go-home pose; None = HOME_Q_RAD (made for an upright arm)
     scale: float = 1.5
     scale_rotation: float = 1.5
     precision_factor: float = 0.3
@@ -129,7 +130,7 @@ class M3ArmTeleop:
         self.mapper = ClutchPoseMapper(
             R=self.r_calib.copy(), scale=self.cfg.scale, scale_rotation=self.cfg.scale_rotation,
             rot_reach_limit=self.cfg.rot_reach_limit, pos_reach_limit=self.cfg.pos_reach_limit)
-        q0 = HOME_Q_RAD if q_init_fw is None else np.asarray(q_init_fw, float)
+        q0 = self.home_q() if q_init_fw is None else np.asarray(q_init_fw, float)
         self.q = self.kin.from_firmware(q0)          # sim convention, rad
         self.name = ""                                 # set by M3Arm; only used to label recordings
         self._seg = 0                                   # engage counter (recording)
@@ -190,6 +191,9 @@ class M3ArmTeleop:
             if self._q_meas is not None and t_mono > self._q_meas_time:
                 self._meas_speed = float(np.linalg.norm(q - self._q_meas)) / (t_mono - self._q_meas_time)
             self._q_meas, self._q_meas_time = q, t_mono
+
+    def home_q(self) -> np.ndarray:
+        return HOME_Q_RAD if self.cfg.home_q_rad is None else np.asarray(self.cfg.home_q_rad, float)
 
     def request_home(self, now: float | None = None, duration_s: float | None = None) -> None:
         """Start the go-home ramp (also used by the legacy 'recenter' message)."""
@@ -388,7 +392,7 @@ class M3ArmTeleop:
                 q0, t0, duration = self._ramp
                 s = min((now - t0) / duration, 1.0)
                 s = s * s * (3 - 2 * s)  # smoothstep
-                self.q = q0 + s * (self.kin.from_firmware(HOME_Q_RAD) - q0)
+                self.q = q0 + s * (self.kin.from_firmware(self.home_q()) - q0)
                 if s >= 1.0:
                     self._ramp = None
                     self._log_release("home done")

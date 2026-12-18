@@ -5,8 +5,10 @@ tomato is, in table coordinates. When the operator presses the approach buttons,
 to a point above the tomato, gripper pointing down, and stops. The operator then takes over with
 the clutch as usual (a clutch squeeze also aborts the move).
 
-Table frame, millimetres: origin on the table midway between the two arm bases, x forward (the
-way the arms face), y left, z up. Both arms face +x, `spacing_mm` apart (left at +y).
+Table frame, millimetres: origin on the table directly below the midpoint between the two arm
+bases, x forward (the way the arms face), y left, z up. The bases are `spacing_mm` apart (left at +y),
+`base_height_mm` above the table, each turned by `mount_pitch_deg` (see m3_mount.py: 0 = flat on the
+table, 90 = rolled forward so the arm's front points down at the table).
 
 What it checks before moving (all with the server's own arm model):
   * the spot is reachable by BOTH arms with the gripper within `max_tilt_deg` of straight down,
@@ -29,6 +31,7 @@ import mujoco
 import numpy as np
 
 from m3_kinematics import HOME_Q_RAD, M3Kinematics
+from m3_mount import mount_matrix
 
 ARMS = ("left", "right")
 DEG = math.pi / 180.0
@@ -41,6 +44,8 @@ _DOWN = np.column_stack(((0.0, 1.0, 0.0), (0.0, 0.0, -1.0), (-1.0, 0.0, 0.0)))
 @dataclass
 class ApproachConfig:
     spacing_mm: float = 390.0       # base to base
+    mount_pitch_deg: float = 0.0    # 0 flat on the table, 90 rolled forward (arm front points down)
+    base_height_mm: float = 0.0     # base plate centre above the table
     hover_mm: float = 100.0         # tool tip height above the tomato's centre
     side_mm: float = 50.0           # each arm stops this far to its own side of the tomato
     tomato_z_mm: float = 25.0       # tomato centre above the table
@@ -65,7 +70,16 @@ class Plan:
 
 
 def base_offset_mm(arm: str, cfg: ApproachConfig) -> np.ndarray:
-    return np.array([0.0, cfg.spacing_mm / 2 if arm == "left" else -cfg.spacing_mm / 2, 0.0])
+    """Where the arm's base origin is in the table frame."""
+    return np.array([0.0, cfg.spacing_mm / 2 if arm == "left" else -cfg.spacing_mm / 2, cfg.base_height_mm])
+
+
+def arm_to_table(arm: str, arm_mm, cfg: ApproachConfig) -> np.ndarray:
+    return base_offset_mm(arm, cfg) + mount_matrix(cfg.mount_pitch_deg) @ np.asarray(arm_mm, float)
+
+
+def table_to_arm(arm: str, table_mm, cfg: ApproachConfig) -> np.ndarray:
+    return mount_matrix(cfg.mount_pitch_deg).T @ (np.asarray(table_mm, float) - base_offset_mm(arm, cfg))
 
 
 def smoothstep(s: float) -> float:
@@ -73,34 +87,45 @@ def smoothstep(s: float) -> float:
     return s * s * (3 - 2 * s)
 
 
-def _tilt_from_down_deg(kin: M3Kinematics, q) -> float:
+def _tilt_from_down_deg(kin: M3Kinematics, q, cfg: ApproachConfig) -> float:
+    """Angle between the way the gripper points and straight down in the room."""
     _, rot = kin.fk_matrix(q)
-    return math.degrees(math.acos(float(np.clip(-rot[2, 1], -1.0, 1.0))))
+    down_in_arm = mount_matrix(cfg.mount_pitch_deg).T @ np.array([0.0, 0.0, -1.0])
+    return math.degrees(math.acos(float(np.clip(rot[:, 1] @ down_in_arm, -1.0, 1.0))))
 
 
 def solve_hover(kin: M3Kinematics, target_arm_mm, cfg: ApproachConfig):
     """Joint angles (sim convention, rad) putting the tool tip at target_arm_mm (arm base frame),
-    gripper pointing down, or (None, reason)."""
+    gripper pointing straight down in the room, or (None, reason)."""
     x, y, z = target_arm_mm
-    if math.hypot(x, y) < 100.0:
+    if math.hypot(x, y) < 100.0 and abs(z) < 100.0:
         return None, "too close to the arm base"
-    yaw = math.atan2(y, x)
-    c, s = math.cos(yaw), math.sin(yaw)
-    rot = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]) @ _DOWN
-    quat = np.zeros(4)
-    mujoco.mju_mat2Quat(quat, rot.flatten())
+    mount = mount_matrix(cfg.mount_pitch_deg)
+    base_yaw = math.atan2(y, x)           # base joint angle that faces the target, in the arm frame
+    upright = abs(cfg.mount_pitch_deg) < 1e-6
+    # The gripper's turn about its own pointing direction is set by the wrist roll and cannot be
+    # chosen freely with 5 joints, so try several and keep the best.
+    turns = [base_yaw] if upright else [0.0, 45 * DEG, -45 * DEG, 90 * DEG, -90 * DEG, 135 * DEG, -135 * DEG, math.pi]
     goal = np.asarray(target_arm_mm, float) / 1000.0
     best = None
-    for sh, el, tilt in cfg.seeds:
-        q0 = np.array([yaw, sh * DEG, el * DEG, tilt * DEG, 0.0])
-        result = kin.solve(q0, goal, quat, iters=300, tol_m=5e-4)
-        err_mm = result.pos_error_m * 1000.0
-        tilt_err = _tilt_from_down_deg(kin, result.q)
-        score = err_mm + tilt_err
-        if best is None or score < best[0]:
-            best = (score, result, err_mm, tilt_err)
-        if err_mm < 1.0 and tilt_err < 3.0 and not result.at_limit:
-            break
+    for turn in turns:
+        c, s = math.cos(turn), math.sin(turn)
+        rot_world = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]) @ _DOWN
+        quat = np.zeros(4)
+        mujoco.mju_mat2Quat(quat, (mount.T @ rot_world).flatten())
+        for sh, el, tilt in cfg.seeds:
+            q0 = np.array([base_yaw, sh * DEG, el * DEG, tilt * DEG, 0.0])
+            result = kin.solve(q0, goal, quat, iters=300, tol_m=5e-4)
+            err_mm = result.pos_error_m * 1000.0
+            tilt_err = _tilt_from_down_deg(kin, result.q, cfg)
+            score = err_mm + tilt_err
+            if best is None or score < best[0]:
+                best = (score, result, err_mm, tilt_err)
+            if err_mm < 1.0 and tilt_err < 3.0 and not result.at_limit:
+                break
+        else:
+            continue
+        break
     _, result, err_mm, tilt_err = best
     if err_mm > 3.0:
         return None, f"out of reach ({err_mm:.0f} mm short)"
@@ -117,8 +142,8 @@ def _check_path(kin: M3Kinematics, legs, cfg: ApproachConfig) -> str:
             for arm in ARMS:
                 q = q_start[arm] + s * (q_end[arm] - q_start[arm])
                 tip, _ = kin.fk(q)
-                tips[arm] = tip * 1000.0 + base_offset_mm(arm, cfg)
-                wrists[arm] = kin.wrist_pos(q) * 1000.0 + base_offset_mm(arm, cfg)
+                tips[arm] = arm_to_table(arm, tip * 1000.0, cfg)
+                wrists[arm] = arm_to_table(arm, kin.wrist_pos(q) * 1000.0, cfg)
                 low = min(tips[arm][2], wrists[arm][2])
                 if low < cfg.min_height_mm:
                     return f"{arm} arm would go down to {low:.0f} mm on the way"
@@ -142,11 +167,11 @@ def plan_approach(kin: M3Kinematics, q_now: dict, tomato_mm, cfg: ApproachConfig
     q_hover, end_tool, tilt = {}, {}, {}
     for arm in ARMS:
         world = np.array([tx, ty + (cfg.side_mm if arm == "left" else -cfg.side_mm), z])
-        target = world - base_offset_mm(arm, cfg)
+        target = table_to_arm(arm, world, cfg)
         q, why = solve_hover(kin, target, cfg)
         if q is None:
             return Plan(False, f"{arm} arm: {why} (target {target[0]:.0f}, {target[1]:.0f}, {target[2]:.0f} mm in its frame)")
-        q_hover[arm], end_tool[arm], tilt[arm] = q, world, _tilt_from_down_deg(kin, q)
+        q_hover[arm], end_tool[arm], tilt[arm] = q, world, _tilt_from_down_deg(kin, q, cfg)
 
     q_start = {a: np.asarray(q_now[a], float) for a in ARMS}
     candidates = [[(q_start, q_hover)]]

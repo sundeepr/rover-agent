@@ -39,7 +39,8 @@ import m3_joint_port
 import m3_recorder
 from m3_arm import M3Arm, M3ArmOptions
 from m3_kinematics import IkConfig
-from m3_teleop import M3TeleopConfig
+from m3_mount import calibration_for_mount
+from m3_teleop import DEFAULT_R_CALIB, M3TeleopConfig
 
 import serial
 import websockets
@@ -1375,6 +1376,16 @@ def main():
     g.add_argument("--m3-send-hz", type=float, default=30.0, help="joint command rate to the arm")
     g.add_argument("--m3-feedback-hz", type=float, default=15.0,
                    help="T:105 poll rate (0 = off); the arm answers in ~50 ms, so at most ~19")
+    g.add_argument("--m3-mount-pitch-deg", type=float, default=0.0,
+                   help="how the arm bases are mounted: 0 = flat on the table, 90 = rolled forward so the "
+                        "arm's front points down (arms hanging from a bar). Both arms; see m3_mount.py")
+    g.add_argument("--m3-base-height-mm", type=float, default=0.0,
+                   help="height of the base plate centre above the table (used by --approach)")
+    g.add_argument("--m3-home-deg", default=None, metavar="B,S,E,T,R",
+                   help="go-home pose, degrees (default: the folded pose, made for an upright arm)")
+    g.add_argument("--approach-max-tilt-deg", type=float, default=None,
+                   help="how far from straight down the gripper may be at the end (default 10, "
+                        "or 35 when the bases are tilted)")
     g.add_argument("--approach", action="store_true",
                    help="let the headset's approach buttons (right B + left Y together) move both arms "
                         "above the tomato the detector reports. Needs --joint-port and two M3 arms")
@@ -1494,6 +1505,19 @@ def main():
         closed = args.m3_gripper_closed_deg if closed is None else closed
         return (opened, closed) if opened >= 0 and closed >= 0 else (None, None)
 
+    mounted = abs(args.m3_mount_pitch_deg) > 1e-6
+    mount_calibration = (calibration_for_mount(DEFAULT_R_CALIB, args.m3_mount_pitch_deg)
+                         if mounted else [row[:] for row in DEFAULT_R_CALIB])
+    home_q_rad = (None if args.m3_home_deg is None
+                  else [math.radians(float(v)) for v in args.m3_home_deg.split(",")])
+    if home_q_rad is not None and len(home_q_rad) != 5:
+        sys.exit("--m3-home-deg needs 5 numbers: base,shoulder,elbow,wrist_tilt,wrist_roll")
+    if mounted:
+        print(f"[mount] arm bases tilted {args.m3_mount_pitch_deg:g} deg, {args.m3_base_height_mm:g} mm above the table. "
+              "Check VR direction mapping with the arms powered and a hand on the switch.")
+        if args.m3_home_deg is None:
+            print("[mount] home is the default folded pose (shoulder -90, elbow 180): the arms will move "
+                  "there at startup. Pass --m3-no-home-on-start to leave them where they are.")
     states = {}
     if serial_ports:
         time.sleep(2)
@@ -1509,6 +1533,7 @@ def main():
                 states[name] = initialize_m3_arm(
                     name, ser, profile,
                     M3TeleopConfig(
+                        r_calib=mount_calibration, home_q_rad=home_q_rad,
                         scale=args.m3_scale, precision_factor=args.m3_precision,
                         use_orientation=not args.m3_no_orientation, stage=args.m3_stage,
                         pos_reach_limit=args.m3_link_limit,
@@ -1547,7 +1572,10 @@ def main():
     if all(name in states and states[name].m3 is not None for name in ("left", "right")):
         APPROACH = m3_approach.ApproachController(states, m3_approach.ApproachConfig(
             spacing_mm=args.approach_spacing_mm, hover_mm=args.approach_hover_mm,
-            side_mm=args.approach_side_mm))
+            side_mm=args.approach_side_mm, mount_pitch_deg=args.m3_mount_pitch_deg,
+            base_height_mm=args.m3_base_height_mm,
+            max_tilt_deg=(args.approach_max_tilt_deg if args.approach_max_tilt_deg is not None
+                          else (35.0 if mounted else 10.0))))
         APPROACH.enabled = args.approach
         print(f"[approach] {'ENABLED: buttons will move both arms' if args.approach else 'planning only (dry runs); start with --approach to move'}")
     elif args.approach:
