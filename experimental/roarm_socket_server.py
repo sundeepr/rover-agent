@@ -1382,6 +1382,9 @@ def main():
                         "arm's front points down (arms hanging from a bar). Both arms; see m3_mount.py")
     g.add_argument("--m3-base-height-mm", type=float, default=0.0,
                    help="height of the base plate centre above the table (used by --approach)")
+    g.add_argument("--m3-base-x-mm", type=float, default=0.0,
+                   help="how far FORWARD of the table-frame origin (where the calibration marks were measured "
+                        "from) the bases are; negative if they are behind it (used by --approach)")
     g.add_argument("--m3-home-deg", default=None, metavar="B,S,E,T,R",
                    help="go-home pose, degrees (default: the folded pose, made for an upright arm)")
     g.add_argument("--approach-max-tilt-deg", type=float, default=None,
@@ -1514,7 +1517,8 @@ def main():
     if home_q_rad is not None and len(home_q_rad) != 5:
         sys.exit("--m3-home-deg needs 5 numbers: base,shoulder,elbow,wrist_tilt,wrist_roll")
     if mounted:
-        print(f"[mount] arm bases tilted {args.m3_mount_pitch_deg:g} deg, {args.m3_base_height_mm:g} mm above the table. "
+        print(f"[mount] arm bases tilted {args.m3_mount_pitch_deg:g} deg, {args.m3_base_height_mm:g} mm above the table, "
+              f"{args.m3_base_x_mm:g} mm forward of the table origin. "
               "Check VR direction mapping with the arms powered and a hand on the switch.")
         if args.m3_home_deg is None:
             print("[mount] home is the default folded pose (shoulder -90, elbow 180): the arms will move "
@@ -1574,7 +1578,7 @@ def main():
         APPROACH = m3_approach.ApproachController(states, m3_approach.ApproachConfig(
             spacing_mm=args.approach_spacing_mm, hover_mm=args.approach_hover_mm,
             side_mm=args.approach_side_mm, mount_pitch_deg=args.m3_mount_pitch_deg,
-            base_height_mm=args.m3_base_height_mm,
+            base_height_mm=args.m3_base_height_mm, base_x_mm=args.m3_base_x_mm,
             max_tilt_deg=(args.approach_max_tilt_deg if args.approach_max_tilt_deg is not None
                           else (35.0 if mounted else 10.0))))
         APPROACH.enabled = args.approach

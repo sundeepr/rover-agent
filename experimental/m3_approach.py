@@ -5,10 +5,11 @@ tomato is, in table coordinates. When the operator presses the approach buttons,
 to a point above the tomato, gripper pointing down, and stops. The operator then takes over with
 the clutch as usual (a clutch squeeze also aborts the move).
 
-Table frame, millimetres: origin on the table directly below the midpoint between the two arm
-bases, x forward (the way the arms face), y left, z up. The bases are `spacing_mm` apart (left at +y),
-`base_height_mm` above the table, each turned by `mount_pitch_deg` (see m3_mount.py: 0 = flat on the
-table, 90 = rolled forward so the arm's front points down at the table).
+Table frame, millimetres: x forward (the way the arms face), y left, z up, with its origin on the
+table at the point the calibration marks were measured from. The bases are `spacing_mm` apart
+(left at +y, centred on y = 0), `base_x_mm` forward of the origin, `base_height_mm` above the table,
+each turned by `mount_pitch_deg` (see m3_mount.py: 0 = flat on the table, 90 = rolled forward so the
+arm's front points down at the table).
 
 What it checks before moving (all with the server's own arm model):
   * the spot is reachable by BOTH arms with the gripper within `max_tilt_deg` of straight down,
@@ -46,6 +47,7 @@ class ApproachConfig:
     spacing_mm: float = 390.0       # base to base
     mount_pitch_deg: float = 0.0    # 0 flat on the table, 90 rolled forward (arm front points down)
     base_height_mm: float = 0.0     # base plate centre above the table
+    base_x_mm: float = 0.0          # how far forward of the table-frame origin the bases are
     hover_mm: float = 100.0         # tool tip height above the tomato's centre
     side_mm: float = 50.0           # each arm stops this far to its own side of the tomato
     tomato_z_mm: float = 25.0       # tomato centre above the table
@@ -71,7 +73,8 @@ class Plan:
 
 def base_offset_mm(arm: str, cfg: ApproachConfig) -> np.ndarray:
     """Where the arm's base origin is in the table frame."""
-    return np.array([0.0, cfg.spacing_mm / 2 if arm == "left" else -cfg.spacing_mm / 2, cfg.base_height_mm])
+    return np.array([cfg.base_x_mm, cfg.spacing_mm / 2 if arm == "left" else -cfg.spacing_mm / 2,
+                     cfg.base_height_mm])
 
 
 def arm_to_table(arm: str, arm_mm, cfg: ApproachConfig) -> np.ndarray:
