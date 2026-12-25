@@ -1518,7 +1518,10 @@ def main():
         closed = getattr(args, f"m3_{side}_gripper_closed_deg")
         opened = args.m3_gripper_open_deg if opened is None else opened
         closed = args.m3_gripper_closed_deg if closed is None else closed
-        return (opened, closed) if opened >= 0 and closed >= 0 else (None, None)
+        result = (opened, closed) if opened >= 0 and closed >= 0 else (None, None)
+        print(f"[gripper] {side} arm: open {result[0]} deg, closed {result[1]} deg, grip button -> "
+              f"{args.m3_grip_deg if args.m3_grip_deg >= 0 else 'closed end'} deg")
+        return result
 
     mounted = abs(args.m3_mount_pitch_deg) > 1e-6
     mount_calibration = (calibration_for_mount(DEFAULT_R_CALIB, args.m3_mount_pitch_deg)
@@ -1546,6 +1549,7 @@ def main():
                       "check its limits and command layout before driving the arm")
             if profile.name == "m3":
                 from m3_link import DEFAULT_ACC_WIRE, DEFAULT_SPD_WIRE
+                grip_range = gripper_angles(name)
                 states[name] = initialize_m3_arm(
                     name, ser, profile,
                     M3TeleopConfig(
@@ -1557,8 +1561,8 @@ def main():
                         ik=IkConfig(decoupled=not args.m3_coupled_ik),
                         cup_speed_per_s=args.m3_cup_speed,
                         grip_press_wire_deg=args.m3_grip_deg if args.m3_grip_deg >= 0 else None,
-                        gripper_open_wire_deg=gripper_angles(name)[0],
-                        gripper_closed_wire_deg=gripper_angles(name)[1]),
+                        gripper_open_wire_deg=grip_range[0],
+                        gripper_closed_wire_deg=grip_range[1]),
                     M3ArmOptions(
                         send_hz=args.m3_send_hz, feedback_hz=args.m3_feedback_hz,
                         home_on_start=not args.m3_no_home_on_start,

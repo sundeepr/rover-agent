@@ -56,6 +56,9 @@ class ApproachConfig:
     tomato_z_mm: float = 25.0       # tomato centre above the table
     min_height_mm: float = 30.0     # lowest the tool tip or wrist may be on the way
     min_gap_mm: float = 80.0        # closest the two arms' tips (or wrists) may come
+    keep_roll_arms: tuple = ("right",)   # these arms keep the wrist roll at roll_default_deg
+    roll_default_deg: float = 0.0
+    max_roll_dev_deg: float = 8.0
     max_tilt_deg: float = 10.0      # gripper may be this far from straight down at the end
     max_target_age_s: float = 2.0   # detector report must be this fresh
     speed_fraction: float = 0.6     # average speed as a fraction of the joint cap
@@ -100,7 +103,7 @@ def _tilt_from_down_deg(kin: M3Kinematics, q, cfg: ApproachConfig) -> float:
     return math.degrees(math.acos(float(np.clip(rot[:, 1] @ down_in_arm, -1.0, 1.0))))
 
 
-def solve_hover(kin: M3Kinematics, target_arm_mm, cfg: ApproachConfig):
+def solve_hover(kin: M3Kinematics, target_arm_mm, cfg: ApproachConfig, keep_roll: bool = False):
     """Joint angles (sim convention, rad) putting the tool tip at target_arm_mm (arm base frame),
     gripper pointing straight down in the room, or (None, reason)."""
     x, y, z = target_arm_mm
@@ -113,30 +116,55 @@ def solve_hover(kin: M3Kinematics, target_arm_mm, cfg: ApproachConfig):
     # chosen freely with 5 joints, so try several and keep the best.
     turns = [base_yaw] if upright else [0.0, 45 * DEG, -45 * DEG, 90 * DEG, -90 * DEG, 135 * DEG, -135 * DEG, math.pi]
     goal = np.asarray(target_arm_mm, float) / 1000.0
-    best = None
-    for turn in turns:
+    roll0 = cfg.roll_default_deg * DEG
+
+    def roll_dev(q) -> float:
+        return abs((q[4] - roll0 + math.pi) % (2.0 * math.pi) - math.pi)
+
+    def attempt(turn, q0):
         c, s = math.cos(turn), math.sin(turn)
         rot_world = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]) @ _DOWN
         quat = np.zeros(4)
         mujoco.mju_mat2Quat(quat, (mount.T @ rot_world).flatten())
+        result = kin.solve(q0, goal, quat, iters=300, tol_m=5e-4)
+        err_mm = result.pos_error_m * 1000.0
+        tilt_err = _tilt_from_down_deg(kin, result.q, cfg)
+        roll_err = math.degrees(roll_dev(result.q)) if keep_roll else 0.0
+        # a wrist roll away from its default counts heavily, so such solutions only win as a last resort
+        return (err_mm + tilt_err + 2.0 * roll_err, result, err_mm, tilt_err, roll_err, turn)
+
+    def good(c):
+        return c[2] < 1.0 and c[3] < 3.0 and not c[1].at_limit and (not keep_roll or c[4] < 3.0)
+
+    best = None
+    for turn in turns:
         for sh, el, tilt in cfg.seeds:
-            q0 = np.array([base_yaw, sh * DEG, el * DEG, tilt * DEG, 0.0])
-            result = kin.solve(q0, goal, quat, iters=300, tol_m=5e-4)
-            err_mm = result.pos_error_m * 1000.0
-            tilt_err = _tilt_from_down_deg(kin, result.q, cfg)
-            score = err_mm + tilt_err
-            if best is None or score < best[0]:
-                best = (score, result, err_mm, tilt_err)
-            if err_mm < 1.0 and tilt_err < 3.0 and not result.at_limit:
+            c = attempt(turn, np.array([base_yaw, sh * DEG, el * DEG, tilt * DEG, roll0]))
+            if best is None or c[0] < best[0]:
+                best = c
+            if good(c):
                 break
         else:
             continue
         break
-    _, result, err_mm, tilt_err = best
+    # Turning the gripper about its pointing direction moves the wrist roll by the same amount, so
+    # walk the requested turn until the roll is back at its default.
+    if keep_roll and best is not None and not good(best):
+        for _ in range(3):
+            if best[4] < 3.0:
+                break
+            off = best[1].q[4] - roll0
+            for sign in (1.0, -1.0):
+                c = attempt(best[5] + sign * off, best[1].q)
+                if c[0] < best[0]:
+                    best = c
+    _, result, err_mm, tilt_err, roll_err, _ = best
     if err_mm > 3.0:
         return None, f"out of reach ({err_mm:.0f} mm short)"
     if tilt_err > cfg.max_tilt_deg or result.at_limit:
         return None, f"cannot point the gripper down there (off by {tilt_err:.0f} deg)"
+    if keep_roll and roll_err > cfg.max_roll_dev_deg:
+        return None, f"cannot keep the wrist roll at its default there (off by {roll_err:.0f} deg)"
     return result.q, ""
 
 
@@ -173,7 +201,7 @@ def hover_solutions(kin: M3Kinematics, tomato_mm, cfg: ApproachConfig):
     for arm in ARMS:
         world = np.array([tx, ty + (cfg.side_mm if arm == "left" else -cfg.side_mm), z])
         target = table_to_arm(arm, world, cfg)
-        q, why = solve_hover(kin, target, cfg)
+        q, why = solve_hover(kin, target, cfg, keep_roll=arm in cfg.keep_roll_arms)
         if q is None:
             return None, f"{arm} arm: {why} (target {target[0]:.0f}, {target[1]:.0f}, {target[2]:.0f} mm in its frame)"
         out[arm] = (q, world, _tilt_from_down_deg(kin, q, cfg))
