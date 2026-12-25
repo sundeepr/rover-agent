@@ -70,6 +70,7 @@ class ApproachConfig:
     max_target_age_s: float = 2.0   # detector report must be this fresh
     speed_dps: float = 42.0         # joint speed cap for the approach and drop-off (deg/s); the arm's own
                                     # wire speed limit is about 44, above that --m3-spd must be raised too
+    dropoff_speed_dps: float = 60.0  # joint speed cap for the basket drop-off (the wire speed is raised to match)
     speed_fraction: float = 0.6     # average speed as a fraction of the joint cap
     min_leg_s: float = 1.5
     seeds: tuple = field(default_factory=lambda: tuple(
@@ -349,6 +350,27 @@ def plan_dropoff(kin: M3Kinematics, q_now: dict, cfg: ApproachConfig, cap_rad_s:
     return Plan(True, "", legs, {arm: world}, {arm: tilt_off}, sum(t for _, _, t in legs))
 
 
+class _WireSpeed:
+    """Raise the serial link's firmware speed to match the move for its duration, then put it back."""
+
+    def __init__(self, arms, dps: float):
+        self.links = [getattr(m, "link", None) for m in arms]
+        self.want = dps * 1.1
+        self.old = []
+
+    def __enter__(self):
+        for link in self.links:
+            self.old.append(None if link is None else link.spd)
+            if link is not None and link.spd < self.want:
+                link.spd = self.want
+        return self
+
+    def __exit__(self, *exc):
+        for link, old in zip(self.links, self.old):
+            if link is not None and old is not None:
+                link.spd = old
+
+
 class ApproachController:
     """Holds the latest tomato report and runs one approach at a time."""
 
@@ -494,19 +516,20 @@ class ApproachController:
 
         print(f"[approach] MOVING: {summary}")
         open_deg = arms["left"].teleop.cfg.gripper_open_wire_deg
-        for q_start, q_end, seconds in plan.legs:
-            started = time.monotonic()
-            while True:
-                s = smoothstep((time.monotonic() - started) / seconds)
-                for a, m in arms.items():
-                    q = q_start[a] + s * (q_end[a] - q_start[a])
-                    refused = m.set_joint_goal_deg(np.degrees(m.teleop.kin.to_firmware(q)), open_deg,
-                                                   self.cfg.speed_dps)
-                    if refused:
-                        return fail(f"stopped: {a} arm: {refused}")
-                if s >= 1.0:
-                    break
-                await asyncio.sleep(0.05)
+        with _WireSpeed(list(arms.values()), self.cfg.speed_dps):
+            for q_start, q_end, seconds in plan.legs:
+                started = time.monotonic()
+                while True:
+                    s = smoothstep((time.monotonic() - started) / seconds)
+                    for a, m in arms.items():
+                        q = q_start[a] + s * (q_end[a] - q_start[a])
+                        refused = m.set_joint_goal_deg(np.degrees(m.teleop.kin.to_firmware(q)), open_deg,
+                                                       self.cfg.speed_dps)
+                        if refused:
+                            return fail(f"stopped: {a} arm: {refused}")
+                    if s >= 1.0:
+                        break
+                    await asyncio.sleep(0.05)
         return {"ok": True, "message": "arrived; the arms are yours (squeeze a trigger to take over)"}
 
     async def _run_dropoff(self, dry_run: bool) -> dict:
@@ -522,7 +545,7 @@ class ApproachController:
                 if m.teleop._engaged or m.teleop._ramp is not None:
                     return fail(f"the {a} arm is being driven (clutch held, or homing)")
                 q_now[a] = m.teleop.q.copy()
-        cap = self.cfg.speed_dps * DEG
+        cap = self.cfg.dropoff_speed_dps * DEG
         loop = asyncio.get_running_loop()
         plan = await loop.run_in_executor(None, plan_dropoff, self.kin, q_now, self.cfg, cap)
         if not plan.ok:
@@ -537,16 +560,18 @@ class ApproachController:
             return {"ok": True, "dry_run": True, "message": "DRY RUN, nothing moved: " + summary}
         print(f"[dropoff] MOVING: {summary}")
         m = arms["right"]
-        for q_start, q_end, seconds in plan.legs:
-            started = time.monotonic()
-            while True:
-                s = smoothstep((time.monotonic() - started) / seconds)
-                q = q_start["right"] + s * (q_end["right"] - q_start["right"])
-                # no gripper angle: the cup keeps whatever angle it has (the tomato is in it)
-                refused = m.set_joint_goal_deg(np.degrees(m.teleop.kin.to_firmware(q)), None, self.cfg.speed_dps)
-                if refused:
-                    return fail(f"drop-off stopped: right arm: {refused}")
-                if s >= 1.0:
-                    break
-                await asyncio.sleep(0.05)
+        with _WireSpeed([m], self.cfg.dropoff_speed_dps):
+            for q_start, q_end, seconds in plan.legs:
+                started = time.monotonic()
+                while True:
+                    s = smoothstep((time.monotonic() - started) / seconds)
+                    q = q_start["right"] + s * (q_end["right"] - q_start["right"])
+                    # no gripper angle: the cup keeps whatever angle it has (the tomato is in it)
+                    refused = m.set_joint_goal_deg(np.degrees(m.teleop.kin.to_firmware(q)), None,
+                                                   self.cfg.dropoff_speed_dps)
+                    if refused:
+                        return fail(f"drop-off stopped: right arm: {refused}")
+                    if s >= 1.0:
+                        break
+                    await asyncio.sleep(0.05)
         return {"ok": True, "message": "tomato dropped; the arm is yours (right A sends it home and opens the cup)"}
