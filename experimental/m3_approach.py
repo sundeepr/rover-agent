@@ -64,6 +64,7 @@ class ApproachConfig:
     basket_side_mm: float = 0.0        # ... plus this far to the left of the right base (table y)
     basket_z_mm: float = 80.0          # top of the basket's rim above the table
     basket_clearance_mm: float = 100.0 # the cup's tool point stops this far above the rim
+    carry_tilt_deg: float | None = 60.0  # wrist tilt held at this angle (absolute) over the basket; None = hold the cup attitude
     carry_roll_deg: float = 90.0       # wrist roll turned this much (from where it is) before the carry
     dump_roll_deg: float = -120.0      # then turned this much more over the basket to tip the cup
     max_target_age_s: float = 2.0   # detector report must be this fresh
@@ -250,6 +251,33 @@ def plan_approach(kin: M3Kinematics, q_now: dict, tomato_mm, cfg: ApproachConfig
     return Plan(False, f"path not clear: {problem}")
 
 
+def _solve_arm_joints(kin: M3Kinematics, goal_m, tilt: float, roll: float, base_yaw: float, seeds):
+    """Base, shoulder and elbow that put the tool point at goal_m with the wrist tilt and roll fixed.
+    Returns (q, error_mm) for the best of several starts (damped Newton, numeric Jacobian)."""
+    lo, hi = kin.limits[:, 0], kin.limits[:, 1]
+    best = None
+    for sh, el in seeds:
+        q = np.array([base_yaw, sh * DEG, el * DEG, tilt, roll])
+        for _ in range(80):
+            pos, _quat = kin.fk(q)
+            err = goal_m - pos
+            if np.linalg.norm(err) < 2e-4:
+                break
+            jac = np.zeros((3, 3))
+            for j in range(3):
+                dq = q.copy()
+                dq[j] += 1e-4
+                jac[:, j] = (kin.fk(dq)[0] - pos) / 1e-4
+            step = np.linalg.solve(jac.T @ jac + 1e-4 * np.eye(3), jac.T @ err)
+            q[:3] = np.clip(q[:3] + np.clip(step, -0.15, 0.15), lo[:3], hi[:3])
+        error_mm = float(np.linalg.norm(goal_m - kin.fk(q)[0])) * 1000.0
+        if best is None or error_mm < best[1]:
+            best = (q.copy(), error_mm)
+        if error_mm < 1.0:
+            break
+    return best
+
+
 def plan_dropoff(kin: M3Kinematics, q_now: dict, cfg: ApproachConfig, cap_rad_s: float = 30.0 * DEG) -> Plan:
     """Right arm only: carry the cup over the basket while rolling the wrist (the cup ends up in the
     attitude of the rolled pose), then roll the wrist more to tip it out. The left arm stays where it is."""
@@ -272,24 +300,37 @@ def plan_dropoff(kin: M3Kinematics, q_now: dict, cfg: ApproachConfig, cap_rad_s:
     target = table_to_arm(arm, world, cfg)
     goal = target / 1000.0
     base_yaw = math.atan2(target[1], target[0])
-    best = None
-    for sh, el in ((q_a[1] / DEG, q_a[2] / DEG), (-20, 80), (20, 40), (50, 120), (-60, 80), (0, 100)):
-        start = np.array([base_yaw, sh * DEG, el * DEG, q_a[3], roll_a])
-        result = kin.solve(start, goal, quat_hold, iters=400, tol_m=5e-4)
-        err = result.pos_error_m * 1000.0
-        tilt_off = math.degrees(result.rot_error_rad)
-        score = err + 0.2 * tilt_off + (50.0 if result.at_limit else 0.0)
-        if best is None or score < best[0]:
-            best = (score, result, err, tilt_off)
-        if err < 1.0 and not result.at_limit:
-            break
-    _, result, err, tilt_off = best
-    if err > 3.0:
-        return Plan(False, f"the basket is out of reach ({err:.0f} mm short; target {target[0]:.0f}, "
-                           f"{target[1]:.0f}, {target[2]:.0f} mm in the right arm's frame)")
-    if result.at_limit:
-        return Plan(False, "reaching the basket would push a joint to its limit")
-    q_b = result.q.copy()
+    if cfg.carry_tilt_deg is not None:
+        tilt = cfg.carry_tilt_deg * DEG
+        if not (kin.limits[3][0] - 1e-6 <= tilt <= kin.limits[3][1] + 1e-6):
+            return Plan(False, f"a wrist tilt of {cfg.carry_tilt_deg:.0f} deg is outside its limits")
+        q_arm, err = _solve_arm_joints(kin, goal, tilt, roll_a, base_yaw,
+                                       ((q_a[1] / DEG, q_a[2] / DEG), (-20, 80), (20, 40), (50, 120), (-60, 80), (0, 100)))
+        if err > 3.0:
+            return Plan(False, f"the basket is out of reach with the wrist tilted {cfg.carry_tilt_deg:.0f} deg "
+                               f"({err:.0f} mm short; target {target[0]:.0f}, {target[1]:.0f}, {target[2]:.0f} mm "
+                               "in the right arm's frame)")
+        q_b = q_arm
+        tilt_off = 0.0
+    else:
+        best = None
+        for sh, el in ((q_a[1] / DEG, q_a[2] / DEG), (-20, 80), (20, 40), (50, 120), (-60, 80), (0, 100)):
+            start = np.array([base_yaw, sh * DEG, el * DEG, q_a[3], roll_a])
+            result = kin.solve(start, goal, quat_hold, iters=400, tol_m=5e-4)
+            err = result.pos_error_m * 1000.0
+            tilt_off = math.degrees(result.rot_error_rad)
+            score = err + 0.2 * tilt_off + (50.0 if result.at_limit else 0.0)
+            if best is None or score < best[0]:
+                best = (score, result, err, tilt_off)
+            if err < 1.0 and not result.at_limit:
+                break
+        _, result, err, tilt_off = best
+        if err > 3.0:
+            return Plan(False, f"the basket is out of reach ({err:.0f} mm short; target {target[0]:.0f}, "
+                               f"{target[1]:.0f}, {target[2]:.0f} mm in the right arm's frame)")
+        if result.at_limit:
+            return Plan(False, "reaching the basket would push a joint to its limit")
+        q_b = result.q.copy()
     q_b[4] = roll_a                                  # the carry roll stays until the basket
     q_c = q_b.copy()
     q_c[4] = roll_c
@@ -484,9 +525,11 @@ class ApproachController:
         if not plan.ok:
             return fail(f"drop-off not moving: {plan.reason}")
         w = plan.end_tool_mm["right"]
-        summary = (f"right arm: roll {self.cfg.carry_roll_deg:+.0f} deg, carry to the basket "
-                   f"({w[0]:.0f}, {w[1]:.0f}, {w[2]:.0f} mm in the table frame; cup attitude off by "
-                   f"{plan.tilt_deg['right']:.0f} deg), roll {self.cfg.dump_roll_deg:+.0f} deg to tip; {plan.total_s:.1f} s")
+        wrist = (f"wrist tilt {self.cfg.carry_tilt_deg:.0f} deg" if self.cfg.carry_tilt_deg is not None
+                 else f"cup attitude held (off by {plan.tilt_deg['right']:.0f} deg)")
+        summary = (f"right arm: {wrist}, roll {self.cfg.carry_roll_deg:+.0f} deg while carrying to the basket "
+                   f"({w[0]:.0f}, {w[1]:.0f}, {w[2]:.0f} mm in the table frame), then roll "
+                   f"{self.cfg.dump_roll_deg:+.0f} deg to tip; {plan.total_s:.1f} s")
         if dry_run:
             return {"ok": True, "dry_run": True, "message": "DRY RUN, nothing moved: " + summary}
         print(f"[dropoff] MOVING: {summary}")
