@@ -1095,7 +1095,9 @@ def relay_command(
         handle_gripper_message(payload, state, ser)
     elif payload_type == "cup":
         if state.m3 is not None:
-            state.m3.set_cup_rate(float(payload.get("x", 0.0)))
+            # The app reports the stick as pushed right = positive; pushing right opens the cup
+            # (lower angle) and left closes it, so flip the sign here.
+            state.m3.set_cup_rate(-float(payload.get("x", 0.0)))
     elif payload_type == "teleop_delta":
         handle_teleop_message(payload, state, ser)
     elif payload_type == "quest_pose":
