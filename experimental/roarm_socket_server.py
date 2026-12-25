@@ -1619,6 +1619,8 @@ def main():
     if all(name in states and states[name].m3 is not None for name in ("left", "right")):
         APPROACH = m3_approach.ApproachController(states, m3_approach.ApproachConfig(
             spacing_mm=args.approach_spacing_mm, hover_mm=args.approach_hover_mm, forward_mm=args.approach_forward_mm,
+            right_gripper_wire_deg=(args.m3_grip_deg if args.m3_grip_deg >= 0
+                                    else gripper_angles("right")[1]),
             side_mm=args.approach_side_mm, speed_dps=args.approach_speed_dps, dropoff_speed_dps=args.dropoff_speed_dps,
             mount_pitch_deg=args.m3_mount_pitch_deg,
             basket_forward_mm=args.basket_forward_mm, basket_side_mm=args.basket_side_mm,

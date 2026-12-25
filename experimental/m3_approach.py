@@ -56,7 +56,7 @@ class ApproachConfig:
     tomato_z_mm: float = 25.0       # tomato centre above the table
     min_height_mm: float = 30.0     # lowest the tool tip or wrist may be on the way
     min_gap_mm: float = 80.0        # closest the two arms' tips (or wrists) may come
-    keep_roll_arms: tuple = ("right",)   # these arms keep the wrist roll at roll_default_deg
+    keep_roll_arms: tuple = ("left", "right")   # these arms keep the wrist roll at roll_default_deg
     roll_default_deg: float = 0.0
     max_roll_dev_deg: float = 8.0
     max_tilt_deg: float = 10.0      # gripper may be this far from straight down at the end
@@ -67,6 +67,7 @@ class ApproachConfig:
     carry_tilt_deg: float | None = -60.0  # wrist tilt held at this angle (absolute) over the basket; None = hold the cup attitude
     carry_roll_deg: float = 90.0       # wrist roll turned this much (from where it is) before the carry
     dump_roll_deg: float = -120.0      # then turned this much more over the basket to tip the cup
+    right_gripper_wire_deg: float | None = None   # right gripper angle during the approach (None = open)
     max_target_age_s: float = 2.0   # detector report must be this fresh
     speed_dps: float = 42.0         # joint speed cap for the approach and drop-off (deg/s); the arm's own
                                     # wire speed limit is about 44, above that --m3-spd must be raised too
@@ -523,7 +524,9 @@ class ApproachController:
                     s = smoothstep((time.monotonic() - started) / seconds)
                     for a, m in arms.items():
                         q = q_start[a] + s * (q_end[a] - q_start[a])
-                        refused = m.set_joint_goal_deg(np.degrees(m.teleop.kin.to_firmware(q)), open_deg,
+                        grip = (self.cfg.right_gripper_wire_deg
+                                if a == "right" and self.cfg.right_gripper_wire_deg is not None else open_deg)
+                        refused = m.set_joint_goal_deg(np.degrees(m.teleop.kin.to_firmware(q)), grip,
                                                        self.cfg.speed_dps)
                         if refused:
                             return fail(f"stopped: {a} arm: {refused}")
