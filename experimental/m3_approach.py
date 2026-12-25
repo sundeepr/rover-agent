@@ -62,7 +62,7 @@ class ApproachConfig:
     max_tilt_deg: float = 10.0      # gripper may be this far from straight down at the end
     basket_forward_mm: float = 450.0   # basket, straight ahead of the right arm's base (table x)
     basket_side_mm: float = 0.0        # ... plus this far to the left of the right base (table y)
-    basket_z_mm: float = 100.0         # top of the basket's rim above the table
+    basket_z_mm: float = 80.0          # top of the basket's rim above the table
     basket_clearance_mm: float = 100.0 # the cup's tool point stops this far above the rim
     carry_roll_deg: float = 90.0       # wrist roll turned this much (from where it is) before the carry
     dump_roll_deg: float = -120.0      # then turned this much more over the basket to tip the cup
@@ -251,8 +251,8 @@ def plan_approach(kin: M3Kinematics, q_now: dict, tomato_mm, cfg: ApproachConfig
 
 
 def plan_dropoff(kin: M3Kinematics, q_now: dict, cfg: ApproachConfig, cap_rad_s: float = 30.0 * DEG) -> Plan:
-    """Right arm only: roll the wrist, carry the cup over the basket with the cup's attitude held,
-    then roll the wrist back to tip it out. The left arm stays where it is."""
+    """Right arm only: carry the cup over the basket while rolling the wrist (the cup ends up in the
+    attitude of the rolled pose), then roll the wrist more to tip it out. The left arm stays where it is."""
     arm = "right"
     q0 = np.asarray(q_now[arm], float)
     lo, hi = kin.limits[4]
@@ -295,7 +295,8 @@ def plan_dropoff(kin: M3Kinematics, q_now: dict, cfg: ApproachConfig, cap_rad_s:
     q_c[4] = roll_c
     left = np.asarray(q_now["left"], float)
     legs = []
-    for qs, qe in ((q0, q_a), (q_a, q_b), (q_b, q_c)):
+    # The carry roll happens during the move to the basket, not before it; then the dump roll.
+    for qs, qe in ((q0, q_b), (q_b, q_c)):
         worst = float(np.max(np.abs(qe - qs)))
         legs.append(({"left": left, "right": qs}, {"left": left, "right": qe},
                      max(cfg.min_leg_s, worst / (cap_rad_s * cfg.speed_fraction))))

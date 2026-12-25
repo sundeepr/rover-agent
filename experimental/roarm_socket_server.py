@@ -1416,7 +1416,7 @@ def main():
                    help="basket distance straight ahead of the right arm's base (used by the drop-off)")
     g.add_argument("--basket-side-mm", type=float, default=0.0,
                    help="basket offset to the left of the right arm's base (negative = right)")
-    g.add_argument("--basket-z-mm", type=float, default=100.0, help="top of the basket's rim above the table")
+    g.add_argument("--basket-z-mm", type=float, default=80.0, help="top of the basket's rim above the table")
     g.add_argument("--basket-clearance-mm", type=float, default=100.0,
                    help="the cup's tool point stops this far above the rim")
     g.add_argument("--approach-side-mm", type=float, default=50.0,
