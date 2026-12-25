@@ -1394,7 +1394,9 @@ def main():
                    help="let the headset's approach buttons (right B + left Y together) move both arms "
                         "above the tomato the detector reports. Needs --joint-port and two M3 arms")
     g.add_argument("--approach-spacing-mm", type=float, default=390.0, help="base to base distance")
-    g.add_argument("--approach-hover-mm", type=float, default=100.0, help="tool tip height above the tomato")
+    g.add_argument("--approach-hover-mm", type=float, default=125.0, help="tool tip height above the tomato")
+    g.add_argument("--approach-forward-mm", type=float, default=0.0,
+                   help="shift the hover point this far forward (table x) of the detected tomato")
     g.add_argument("--approach-side-mm", type=float, default=50.0,
                    help="each arm stops this far to its own side of the tomato")
     g.add_argument("--m3-no-home-on-start", action="store_true",
@@ -1576,7 +1578,7 @@ def main():
     global APPROACH
     if all(name in states and states[name].m3 is not None for name in ("left", "right")):
         APPROACH = m3_approach.ApproachController(states, m3_approach.ApproachConfig(
-            spacing_mm=args.approach_spacing_mm, hover_mm=args.approach_hover_mm,
+            spacing_mm=args.approach_spacing_mm, hover_mm=args.approach_hover_mm, forward_mm=args.approach_forward_mm,
             side_mm=args.approach_side_mm, mount_pitch_deg=args.m3_mount_pitch_deg,
             base_height_mm=args.m3_base_height_mm, base_x_mm=args.m3_base_x_mm,
             max_tilt_deg=(args.approach_max_tilt_deg if args.approach_max_tilt_deg is not None

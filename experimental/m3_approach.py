@@ -48,7 +48,8 @@ class ApproachConfig:
     mount_pitch_deg: float = 0.0    # 0 flat on the table, 90 rolled forward (arm front points down)
     base_height_mm: float = 0.0     # base plate centre above the table
     base_x_mm: float = 0.0          # how far forward of the table-frame origin the bases are
-    hover_mm: float = 100.0         # tool tip height above the tomato's centre
+    hover_mm: float = 125.0         # tool tip height above the tomato's centre
+    forward_mm: float = 0.0         # shift the hover point this far forward of the tomato (table x)
     side_mm: float = 50.0           # each arm stops this far to its own side of the tomato
     tomato_z_mm: float = 25.0       # tomato centre above the table
     min_height_mm: float = 30.0     # lowest the tool tip or wrist may be on the way
@@ -162,19 +163,31 @@ def _leg_seconds(q_start, q_end, cfg: ApproachConfig, cap_rad_s: float) -> float
     return max(cfg.min_leg_s, worst / (cap_rad_s * cfg.speed_fraction))
 
 
-def plan_approach(kin: M3Kinematics, q_now: dict, tomato_mm, cfg: ApproachConfig,
-                  cap_rad_s: float = 30.0 * DEG) -> Plan:
-    """q_now: arm -> 5 joint angles (sim convention, rad). tomato_mm: x, y in the table frame."""
-    tx, ty = float(tomato_mm[0]), float(tomato_mm[1])
+def hover_solutions(kin: M3Kinematics, tomato_mm, cfg: ApproachConfig):
+    """The slow part of planning: per arm, (q_hover, tool point in the table frame, tilt) or a reason."""
+    tx, ty = float(tomato_mm[0]) + cfg.forward_mm, float(tomato_mm[1])
     z = cfg.tomato_z_mm + cfg.hover_mm
-    q_hover, end_tool, tilt = {}, {}, {}
+    out = {}
     for arm in ARMS:
         world = np.array([tx, ty + (cfg.side_mm if arm == "left" else -cfg.side_mm), z])
         target = table_to_arm(arm, world, cfg)
         q, why = solve_hover(kin, target, cfg)
         if q is None:
-            return Plan(False, f"{arm} arm: {why} (target {target[0]:.0f}, {target[1]:.0f}, {target[2]:.0f} mm in its frame)")
-        q_hover[arm], end_tool[arm], tilt[arm] = q, world, _tilt_from_down_deg(kin, q, cfg)
+            return None, f"{arm} arm: {why} (target {target[0]:.0f}, {target[1]:.0f}, {target[2]:.0f} mm in its frame)"
+        out[arm] = (q, world, _tilt_from_down_deg(kin, q, cfg))
+    return out, ""
+
+
+def plan_approach(kin: M3Kinematics, q_now: dict, tomato_mm, cfg: ApproachConfig,
+                  cap_rad_s: float = 30.0 * DEG, hover=None) -> Plan:
+    """q_now: arm -> 5 joint angles (sim convention, rad). tomato_mm: x, y in the table frame."""
+    if hover is None:
+        hover, why = hover_solutions(kin, tomato_mm, cfg)
+        if hover is None:
+            return Plan(False, why)
+    q_hover = {a: hover[a][0] for a in ARMS}
+    end_tool = {a: hover[a][1] for a in ARMS}
+    tilt = {a: hover[a][2] for a in ARMS}
 
     q_start = {a: np.asarray(q_now[a], float) for a in ARMS}
     candidates = [[(q_start, q_hover)]]
@@ -201,6 +214,8 @@ class ApproachController:
         self.busy = False
         self.enabled = False               # live moves (button or joint port); set by --approach
         self.last_trigger = 0.0
+        self._hover_cache = None           # (key, solutions-or-None, reason)
+        self._warming = False
 
     # ---- inputs ---------------------------------------------------------------
     def set_target(self, x_mm: float, y_mm: float) -> None:
@@ -208,6 +223,36 @@ class ApproachController:
         if self.target is None or now - self.target[2] > 5.0:   # first report, or after a gap
             print(f"[approach] detector reporting a tomato at ({float(x_mm):.0f}, {float(y_mm):.0f}) mm")
         self.target = (float(x_mm), float(y_mm), now)
+        self._warm_up()
+
+    @staticmethod
+    def _key(x, y):
+        return (round(float(x) / 4.0), round(float(y) / 4.0))
+
+    def _warm_up(self) -> None:
+        """Solve the hover poses in the background while the operator waits, so the button is instant."""
+        if self.busy or self._warming or self.target is None:
+            return
+        x, y = self.target[:2]
+        if self._hover_cache is not None and self._hover_cache[0] == self._key(x, y):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._warming = True
+
+        def work():
+            try:
+                t0 = time.monotonic()
+                sol, why = hover_solutions(M3Kinematics(), (x, y), self.cfg)
+                self._hover_cache = (self._key(x, y), sol, why)
+                print(f"[approach] pre-planned ({x:.0f}, {y:.0f}) mm in {time.monotonic() - t0:.1f} s"
+                      + ("" if sol else f": {why}"))
+            finally:
+                self._warming = False
+
+        loop.run_in_executor(None, work)
 
     def trigger(self, dry_run: bool = False) -> asyncio.Task | None:
         """Start an approach (button edge). Ignored while one is running or just started, and a
@@ -257,7 +302,11 @@ class ApproachController:
 
         cap = arms["left"].teleop.cfg.joint_speed_cap_rad_s
         loop = asyncio.get_running_loop()
-        plan = await loop.run_in_executor(None, plan_approach, self.kin, q_now, tomato, self.cfg, cap)
+        cached = self._hover_cache
+        hover = cached[1] if cached is not None and cached[0] == self._key(*tomato) else None
+        t0 = time.monotonic()
+        plan = await loop.run_in_executor(None, lambda: plan_approach(self.kin, q_now, tomato, self.cfg, cap, hover))
+        print(f"[approach] planned in {time.monotonic() - t0:.2f} s" + (" (pre-planned hover)" if hover else ""))
         if not plan.ok:
             return fail(f"not moving: {plan.reason}")
         summary = (f"tomato at ({tomato[0]:.0f}, {tomato[1]:.0f}) mm; grippers to "
