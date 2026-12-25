@@ -62,12 +62,14 @@ class ApproachConfig:
     max_tilt_deg: float = 10.0      # gripper may be this far from straight down at the end
     basket_forward_mm: float = 450.0   # basket, straight ahead of the right arm's base (table x)
     basket_side_mm: float = 0.0        # ... plus this far to the left of the right base (table y)
-    basket_z_mm: float = 80.0          # top of the basket's rim above the table
+    basket_z_mm: float = 150.0         # top of the basket's rim above the table
     basket_clearance_mm: float = 100.0 # the cup's tool point stops this far above the rim
     carry_tilt_deg: float | None = -60.0  # wrist tilt held at this angle (absolute) over the basket; None = hold the cup attitude
     carry_roll_deg: float = 90.0       # wrist roll turned this much (from where it is) before the carry
     dump_roll_deg: float = -120.0      # then turned this much more over the basket to tip the cup
     max_target_age_s: float = 2.0   # detector report must be this fresh
+    speed_dps: float = 42.0         # joint speed cap for the approach and drop-off (deg/s); the arm's own
+                                    # wire speed limit is about 44, above that --m3-spd must be raised too
     speed_fraction: float = 0.6     # average speed as a fraction of the joint cap
     min_leg_s: float = 1.5
     seeds: tuple = field(default_factory=lambda: tuple(
@@ -466,7 +468,7 @@ class ApproachController:
                     return fail(f"the {a} arm is being driven (clutch held, or homing)")
                 q_now[a] = m.teleop.q.copy()
 
-        cap = arms["left"].teleop.cfg.joint_speed_cap_rad_s
+        cap = self.cfg.speed_dps * DEG
         loop = asyncio.get_running_loop()
         found, hover, why = self._cached_hover(*tomato)
         t0 = time.monotonic()
@@ -498,7 +500,8 @@ class ApproachController:
                 s = smoothstep((time.monotonic() - started) / seconds)
                 for a, m in arms.items():
                     q = q_start[a] + s * (q_end[a] - q_start[a])
-                    refused = m.set_joint_goal_deg(np.degrees(m.teleop.kin.to_firmware(q)), open_deg)
+                    refused = m.set_joint_goal_deg(np.degrees(m.teleop.kin.to_firmware(q)), open_deg,
+                                                   self.cfg.speed_dps)
                     if refused:
                         return fail(f"stopped: {a} arm: {refused}")
                 if s >= 1.0:
@@ -519,7 +522,7 @@ class ApproachController:
                 if m.teleop._engaged or m.teleop._ramp is not None:
                     return fail(f"the {a} arm is being driven (clutch held, or homing)")
                 q_now[a] = m.teleop.q.copy()
-        cap = arms["right"].teleop.cfg.joint_speed_cap_rad_s
+        cap = self.cfg.speed_dps * DEG
         loop = asyncio.get_running_loop()
         plan = await loop.run_in_executor(None, plan_dropoff, self.kin, q_now, self.cfg, cap)
         if not plan.ok:
@@ -540,7 +543,7 @@ class ApproachController:
                 s = smoothstep((time.monotonic() - started) / seconds)
                 q = q_start["right"] + s * (q_end["right"] - q_start["right"])
                 # no gripper angle: the cup keeps whatever angle it has (the tomato is in it)
-                refused = m.set_joint_goal_deg(np.degrees(m.teleop.kin.to_firmware(q)), None)
+                refused = m.set_joint_goal_deg(np.degrees(m.teleop.kin.to_firmware(q)), None, self.cfg.speed_dps)
                 if refused:
                     return fail(f"drop-off stopped: right arm: {refused}")
                 if s >= 1.0:

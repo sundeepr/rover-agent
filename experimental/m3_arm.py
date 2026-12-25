@@ -7,6 +7,7 @@ serial port happens in the link's thread.
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from dataclasses import dataclass
@@ -123,10 +124,12 @@ class M3Arm:
         if self.teleop is not None:
             self.teleop.grip_button(closed)
 
-    def set_joint_goal_deg(self, q_deg, gripper_deg: float | None = None) -> str:
+    def set_joint_goal_deg(self, q_deg, gripper_deg: float | None = None,
+                           max_speed_deg_s: float | None = None) -> str:
         if self.teleop is None:
             return "arm not ready"
-        return self.teleop.set_joint_goal(np.radians(np.asarray(q_deg, float)), gripper_deg)
+        return self.teleop.set_joint_goal(np.radians(np.asarray(q_deg, float)), gripper_deg,
+                                          None if max_speed_deg_s is None else math.radians(max_speed_deg_s))
 
     @staticmethod
     def telemetry(fb) -> dict | None:

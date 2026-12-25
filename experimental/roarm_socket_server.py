@@ -1416,9 +1416,12 @@ def main():
                    help="basket distance straight ahead of the right arm's base (used by the drop-off)")
     g.add_argument("--basket-side-mm", type=float, default=0.0,
                    help="basket offset to the left of the right arm's base (negative = right)")
-    g.add_argument("--basket-z-mm", type=float, default=80.0, help="top of the basket's rim above the table")
+    g.add_argument("--basket-z-mm", type=float, default=150.0, help="top of the basket's rim above the table")
     g.add_argument("--basket-clearance-mm", type=float, default=100.0,
                    help="the cup's tool point stops this far above the rim")
+    g.add_argument("--approach-speed-dps", type=float, default=42.0,
+                   help="joint speed cap for the approach and the basket drop-off (default 42 deg/s; "
+                        "the wire speed limit is about 44, so raise --m3-spd as well to go faster)")
     g.add_argument("--approach-side-mm", type=float, default=50.0,
                    help="each arm stops this far to its own side of the tomato")
     g.add_argument("--m3-no-home-on-start", action="store_true",
@@ -1613,7 +1616,8 @@ def main():
     if all(name in states and states[name].m3 is not None for name in ("left", "right")):
         APPROACH = m3_approach.ApproachController(states, m3_approach.ApproachConfig(
             spacing_mm=args.approach_spacing_mm, hover_mm=args.approach_hover_mm, forward_mm=args.approach_forward_mm,
-            side_mm=args.approach_side_mm, mount_pitch_deg=args.m3_mount_pitch_deg,
+            side_mm=args.approach_side_mm, speed_dps=args.approach_speed_dps,
+            mount_pitch_deg=args.m3_mount_pitch_deg,
             basket_forward_mm=args.basket_forward_mm, basket_side_mm=args.basket_side_mm,
             basket_z_mm=args.basket_z_mm, basket_clearance_mm=args.basket_clearance_mm,
             base_height_mm=args.m3_base_height_mm, base_x_mm=args.m3_base_x_mm,

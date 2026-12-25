@@ -165,6 +165,7 @@ class M3ArmTeleop:
         self._last_sent_grip: float | None = None
         self._pos_goal: np.ndarray | None = None             # legacy position-only goal (m)
         self.last_info: dict = {}
+        self._joint_goal_cap: float | None = None
         self._joint_goal: tuple[np.ndarray, float | None, float] | None = None  # (q_fw, closure, time)
 
     # ---- inputs (any thread) ------------------------------------------------------
@@ -242,7 +243,8 @@ class M3ArmTeleop:
         with self._lock:
             self._pos_goal = None if pos_m_armbase is None else np.asarray(pos_m_armbase, float).copy()
 
-    def set_joint_goal(self, q_fw_rad, gripper_wire_deg: float | None = None) -> str:
+    def set_joint_goal(self, q_fw_rad, gripper_wire_deg: float | None = None,
+                       max_speed_rad_s: float | None = None) -> str:
         """Joint-space goal (replay/policy). Returns "" if accepted, else why not.
 
         The operator always wins: refused while the clutch is held or the arm is homing."""
@@ -255,6 +257,7 @@ class M3ArmTeleop:
                 closure = float(np.clip((gripper_wire_deg - lo) / (hi - lo), 0.0, 1.0))
             self._pos_goal = None
             self._joint_goal = (np.asarray(q_fw_rad, float).copy(), closure, time.monotonic())
+            self._joint_goal_cap = max_speed_rad_s      # None = the usual cap for external goals
             return ""
 
     def _step_joint_goal(self, now: float, dt: float) -> None:
@@ -263,7 +266,7 @@ class M3ArmTeleop:
             self._joint_goal = None
             return
         want = np.clip(self.kin.from_firmware(q_fw), self.kin.limits[:, 0], self.kin.limits[:, 1])
-        cap = self.cfg.joint_speed_cap_rad_s * dt
+        cap = (self._joint_goal_cap or self.cfg.joint_speed_cap_rad_s) * dt
         self.q = self.q + np.clip(want - self.q, -cap, cap)
         if closure is not None:
             self._gripper_closure = closure
