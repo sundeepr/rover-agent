@@ -108,6 +108,9 @@ class M3TeleopConfig:
     # your gripper until measured, so the gripper is left alone while these are None.
     gripper_open_wire_deg: float | None = None
     gripper_closed_wire_deg: float | None = None
+    grip_press_wire_deg: float | None = None  # grip button pressed -> go to this angle (None = the closed end)
+    cup_speed_per_s: float = 0.5              # thumbstick: fraction of the open-closed range per second at full push
+    cup_stick_timeout_s: float = 0.3          # no stick message for this long -> the stick counts as released
     ik: IkConfig = field(default_factory=IkConfig)
 
 
@@ -155,6 +158,9 @@ class M3ArmTeleop:
         self._ramp: tuple[np.ndarray, float, float] | None = None   # (start q, start time, seconds)
         self._stale = False
         self._gripper_closure = 0.0
+        self._cup_rate = 0.0                                 # thumbstick, -1..1
+        self._grip_held = False
+        self._cup_rate_time = 0.0
         self._last_sent_q: np.ndarray | None = None
         self._last_sent_grip: float | None = None
         self._pos_goal: np.ndarray | None = None             # legacy position-only goal (m)
@@ -202,11 +208,34 @@ class M3ArmTeleop:
                           self.cfg.home_ramp_s if duration_s is None else duration_s)
             self._pos_goal = None
             self._pos_f = self._quat_f = None
+            self._gripper_closure = 0.0          # home also opens the gripper to its open end
+
+    def grip_button(self, pressed: bool) -> None:
+        """Grip button. Pressed: go to grip_press_wire_deg and let the thumbstick adjust from there
+        while it stays held. Released: the gripper stays where it is (the home button opens it)."""
+        with self._lock:
+            self._grip_held = bool(pressed)
+            if not pressed:
+                return
+            lo, hi, g = self.cfg.gripper_open_wire_deg, self.cfg.gripper_closed_wire_deg, self.cfg.grip_press_wire_deg
+            if g is not None and lo is not None and hi is not None and hi != lo:
+                self._gripper_closure = float(np.clip((g - lo) / (hi - lo), 0.0, 1.0))
+            else:
+                self._gripper_closure = 1.0
 
     def set_gripper_closure(self, closure: float) -> None:
         """Legacy gripper_state path: 0 open .. 1 closed, outside the engage gating."""
         with self._lock:
             self._gripper_closure = float(np.clip(closure, 0.0, 1.0))
+
+    def set_cup_rate(self, rate: float) -> None:
+        """Thumbstick (-1..1): while the grip button is held, the gripper angle changes while it is pushed and stays put when released."""
+        with self._lock:
+            if not self._grip_held:               # the stick only counts while the grip button is held
+                self._cup_rate = 0.0
+                return
+            self._cup_rate = float(np.clip(rate, -1.0, 1.0))
+            self._cup_rate_time = time.monotonic()
 
     def set_position_goal(self, pos_m_armbase: np.ndarray | None) -> None:
         """Legacy path: drive the tool point to an xyz goal (no orientation)."""
@@ -386,6 +415,12 @@ class M3ArmTeleop:
         with self._lock:
             msg, msg_time = self._msg, self._msg_time
             info: dict = {}
+            if self._cup_rate != 0.0:
+                if now - self._cup_rate_time > self.cfg.cup_stick_timeout_s:
+                    self._cup_rate = 0.0
+                else:
+                    self._gripper_closure = float(np.clip(
+                        self._gripper_closure + self._cup_rate * self.cfg.cup_speed_per_s * dt, 0.0, 1.0))
 
             # Go-home ramp owns the joints while it runs.
             if self._ramp is not None:
@@ -417,6 +452,7 @@ class M3ArmTeleop:
                 home = bool(msg.get("home", False))
                 if home and not self._home_prev:
                     self._ramp = (self.q.copy(), now, self.cfg.home_ramp_s)
+                    self._gripper_closure = 0.0      # home also opens the gripper
                     self._home_prev = home
                     self._pos_f = self._quat_f = None
                     return self._output({"ramp": 0.0})

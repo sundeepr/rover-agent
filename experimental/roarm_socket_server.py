@@ -1093,6 +1093,9 @@ def relay_command(
             cancel_relative_move(state)
     elif payload_type == "gripper_state":
         handle_gripper_message(payload, state, ser)
+    elif payload_type == "cup":
+        if state.m3 is not None:
+            state.m3.set_cup_rate(float(payload.get("x", 0.0)))
     elif payload_type == "teleop_delta":
         handle_teleop_message(payload, state, ser)
     elif payload_type == "quest_pose":
@@ -1427,13 +1430,19 @@ def main():
     g.add_argument("--m3-stage", type=int, choices=[1, 2, 3, 4, 5], default=1,
                    help="learning stage: 1 position only, slow; 2 position only; 3 + wrist pitch; "
                         "4 + wrist roll; 5 full orientation tracking")
-    g.add_argument("--m3-gripper-open-deg", type=float, default=145.0,
+    g.add_argument("--m3-gripper-open-deg", type=float, default=165.0,
                    help="firmware gripper angle when open, for both arms unless a per-arm option "
-                        "overrides it (default 145; a negative open or closed value leaves that "
+                        "overrides it (default 165; a negative open or closed value leaves that "
                         "arm's gripper alone)")
-    g.add_argument("--m3-gripper-closed-deg", type=float, default=180.0,
+    g.add_argument("--m3-gripper-closed-deg", type=float, default=195.0,
                    help="firmware gripper angle when closed, for both arms unless a per-arm "
-                        "option overrides it (default 180)")
+                        "option overrides it (default 195)")
+    g.add_argument("--m3-grip-deg", type=float, default=178.0,
+                   help="gripper angle the grip button goes to when pressed (release opens it); the "
+                        "thumbstick adjusts from there. A negative value = go to the closed end (default 178)")
+    g.add_argument("--m3-cup-speed", type=float, default=0.5,
+                   help="thumbstick left/right changes the gripper angle by this fraction of its range "
+                        "per second at full push (default 0.5, so about 2 s end to end)")
     for side in ("right", "left"):
         g.add_argument(f"--m3-{side}-gripper-open-deg", type=float, default=None,
                        help=f"{side} arm only: open angle (overrides --m3-gripper-open-deg)")
@@ -1546,6 +1555,8 @@ def main():
                         pos_reach_limit=args.m3_link_limit,
                         rot_reach_limit=args.m3_rot_limit, wrist_direct=not args.m3_wrist_hold,
                         ik=IkConfig(decoupled=not args.m3_coupled_ik),
+                        cup_speed_per_s=args.m3_cup_speed,
+                        grip_press_wire_deg=args.m3_grip_deg if args.m3_grip_deg >= 0 else None,
                         gripper_open_wire_deg=gripper_angles(name)[0],
                         gripper_closed_wire_deg=gripper_angles(name)[1]),
                     M3ArmOptions(

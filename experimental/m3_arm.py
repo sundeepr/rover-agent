@@ -106,6 +106,10 @@ class M3Arm:
         if self.teleop is not None:
             self.teleop.on_message(msg)
 
+    def set_cup_rate(self, rate: float) -> None:
+        if self.teleop is not None:
+            self.teleop.set_cup_rate(rate)
+
     def set_xyz_goal_mm(self, xyz_fw_mm) -> None:
         """Legacy delta path: a position goal in the firmware's x/y/z frame (mm)."""
         if self.teleop is not None:
@@ -117,7 +121,7 @@ class M3Arm:
 
     def set_gripper_closed(self, closed: bool) -> None:
         if self.teleop is not None:
-            self.teleop.set_gripper_closure(1.0 if closed else 0.0)
+            self.teleop.grip_button(closed)
 
     def set_joint_goal_deg(self, q_deg, gripper_deg: float | None = None) -> str:
         if self.teleop is None:
