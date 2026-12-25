@@ -60,6 +60,7 @@ LISTEN_PORT = 9876
 VERBOSE_STREAM_LOGS = False
 APPROACH = None            # m3_approach.ApproachController, set in main()
 APPROACH_PRESSED: dict = {}
+DROPOFF_PRESSED: dict = {}
 
 GRIPPER_OPEN_RAD = 2.715
 GRIPPER_CLOSED_RAD = math.pi
@@ -1114,6 +1115,15 @@ def relay_command(
                     elif APPROACH.trigger() is None:
                         print("[approach] ignored (already moving)")
             APPROACH_PRESSED[arm_name] = pressed
+            drop = bool(payload.get("dropoff", False))
+            if drop and not DROPOFF_PRESSED.get(arm_name) and APPROACH is not None:
+                if time.monotonic() - APPROACH.last_trigger > 1.0:
+                    print(f"[dropoff] button pressed ({arm_name})")
+                    if not APPROACH.enabled:
+                        print("[dropoff] ignored: server not started with --approach")
+                    elif APPROACH.trigger_dropoff() is None:
+                        print("[dropoff] ignored (already moving)")
+            DROPOFF_PRESSED[arm_name] = drop
     else:
         print(f"[!] unsupported payload type from {addr}: {payload_type!r}")
 
@@ -1402,6 +1412,13 @@ def main():
     g.add_argument("--approach-hover-mm", type=float, default=125.0, help="tool tip height above the tomato")
     g.add_argument("--approach-forward-mm", type=float, default=0.0,
                    help="shift the hover point this far forward (table x) of the detected tomato")
+    g.add_argument("--basket-forward-mm", type=float, default=450.0,
+                   help="basket distance straight ahead of the right arm's base (used by the drop-off)")
+    g.add_argument("--basket-side-mm", type=float, default=0.0,
+                   help="basket offset to the left of the right arm's base (negative = right)")
+    g.add_argument("--basket-z-mm", type=float, default=100.0, help="top of the basket's rim above the table")
+    g.add_argument("--basket-clearance-mm", type=float, default=100.0,
+                   help="the cup's tool point stops this far above the rim")
     g.add_argument("--approach-side-mm", type=float, default=50.0,
                    help="each arm stops this far to its own side of the tomato")
     g.add_argument("--m3-no-home-on-start", action="store_true",
@@ -1597,6 +1614,8 @@ def main():
         APPROACH = m3_approach.ApproachController(states, m3_approach.ApproachConfig(
             spacing_mm=args.approach_spacing_mm, hover_mm=args.approach_hover_mm, forward_mm=args.approach_forward_mm,
             side_mm=args.approach_side_mm, mount_pitch_deg=args.m3_mount_pitch_deg,
+            basket_forward_mm=args.basket_forward_mm, basket_side_mm=args.basket_side_mm,
+            basket_z_mm=args.basket_z_mm, basket_clearance_mm=args.basket_clearance_mm,
             base_height_mm=args.m3_base_height_mm, base_x_mm=args.m3_base_x_mm,
             max_tilt_deg=(args.approach_max_tilt_deg if args.approach_max_tilt_deg is not None
                           else (35.0 if mounted else 10.0))))

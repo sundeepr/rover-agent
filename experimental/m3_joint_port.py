@@ -8,6 +8,7 @@ Out, at `hz`:  {"type":"joint_state","t":mono,"wall":unix,"arms":{"left":{...},"
 In:            {"type":"joint_target","arm":"left","q_deg":[b,s,e,t,r],"gripper_deg":h}
                -> {"type":"joint_target_rejected","arm":..,"reason":..} when not applied
                {"type":"tomato_position","x_mm":..,"y_mm":..}   table frame, see m3_approach.py
+               {"type":"dropoff","dry_run":true}  same for the basket drop-off (right arm); replies approach_result
                {"type":"approach","dry_run":true}  plan only; replies {"type":"approach_result",...}
                  (a live approach, dry_run false, also works but only with --approach)
 Targets are applied only if the server was started with --joint-commands. Send them
@@ -43,7 +44,8 @@ def _apply(payload: dict, states: dict, commands: bool) -> str:
 
 async def _approach(controller, payload: dict, writer) -> None:
     dry_run = bool(payload.get("dry_run", True))
-    task = controller.trigger(dry_run)
+    task = (controller.trigger_dropoff(dry_run) if payload.get("type") == "dropoff"
+            else controller.trigger(dry_run))
     if task is None:
         result = {"ok": False, "message": "not started: busy, just started, or live approach not enabled (--approach)"}
     else:
@@ -71,7 +73,7 @@ async def serve(port: int, states: dict, hz: float = 30.0, commands: bool = Fals
             while (line := await reader.readline()) and not writer.is_closing():
                 try:
                     payload = json.loads(line)
-                    if approach is not None and payload.get("type") in ("tomato_position", "approach"):
+                    if approach is not None and payload.get("type") in ("tomato_position", "approach", "dropoff"):
                         if payload["type"] == "tomato_position":
                             approach.set_target(payload["x_mm"], payload["y_mm"])
                         else:

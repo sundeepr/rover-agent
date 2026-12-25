@@ -60,6 +60,12 @@ class ApproachConfig:
     roll_default_deg: float = 0.0
     max_roll_dev_deg: float = 8.0
     max_tilt_deg: float = 10.0      # gripper may be this far from straight down at the end
+    basket_forward_mm: float = 450.0   # basket, straight ahead of the right arm's base (table x)
+    basket_side_mm: float = 0.0        # ... plus this far to the left of the right base (table y)
+    basket_z_mm: float = 100.0         # top of the basket's rim above the table
+    basket_clearance_mm: float = 100.0 # the cup's tool point stops this far above the rim
+    carry_roll_deg: float = 90.0       # wrist roll turned this much (from where it is) before the carry
+    dump_roll_deg: float = -120.0      # then turned this much more over the basket to tip the cup
     max_target_age_s: float = 2.0   # detector report must be this fresh
     speed_fraction: float = 0.6     # average speed as a fraction of the joint cap
     min_leg_s: float = 1.5
@@ -244,6 +250,61 @@ def plan_approach(kin: M3Kinematics, q_now: dict, tomato_mm, cfg: ApproachConfig
     return Plan(False, f"path not clear: {problem}")
 
 
+def plan_dropoff(kin: M3Kinematics, q_now: dict, cfg: ApproachConfig, cap_rad_s: float = 30.0 * DEG) -> Plan:
+    """Right arm only: roll the wrist, carry the cup over the basket with the cup's attitude held,
+    then roll the wrist back to tip it out. The left arm stays where it is."""
+    arm = "right"
+    q0 = np.asarray(q_now[arm], float)
+    lo, hi = kin.limits[4]
+    roll_a = q0[4] + cfg.carry_roll_deg * DEG
+    roll_c = roll_a + cfg.dump_roll_deg * DEG
+    for name, value in (("carry", roll_a), ("dump", roll_c)):
+        if value < lo - 1e-6 or value > hi + 1e-6:
+            return Plan(False, f"the wrist roll for the {name} would be {math.degrees(value):.0f} deg, outside "
+                               f"its limits ({math.degrees(lo):.0f} to {math.degrees(hi):.0f}); "
+                               "go home first so the roll starts at its default")
+    q_a = q0.copy()
+    q_a[4] = roll_a
+    _, quat_hold = kin.fk(q_a)                      # keep the cup's attitude while it travels
+    world = np.array([cfg.base_x_mm + cfg.basket_forward_mm,
+                      -cfg.spacing_mm / 2 + cfg.basket_side_mm,
+                      cfg.basket_z_mm + cfg.basket_clearance_mm])
+    target = table_to_arm(arm, world, cfg)
+    goal = target / 1000.0
+    base_yaw = math.atan2(target[1], target[0])
+    best = None
+    for sh, el in ((q_a[1] / DEG, q_a[2] / DEG), (-20, 80), (20, 40), (50, 120), (-60, 80), (0, 100)):
+        start = np.array([base_yaw, sh * DEG, el * DEG, q_a[3], roll_a])
+        result = kin.solve(start, goal, quat_hold, iters=400, tol_m=5e-4)
+        err = result.pos_error_m * 1000.0
+        tilt_off = math.degrees(result.rot_error_rad)
+        score = err + 0.2 * tilt_off + (50.0 if result.at_limit else 0.0)
+        if best is None or score < best[0]:
+            best = (score, result, err, tilt_off)
+        if err < 1.0 and not result.at_limit:
+            break
+    _, result, err, tilt_off = best
+    if err > 3.0:
+        return Plan(False, f"the basket is out of reach ({err:.0f} mm short; target {target[0]:.0f}, "
+                           f"{target[1]:.0f}, {target[2]:.0f} mm in the right arm's frame)")
+    if result.at_limit:
+        return Plan(False, "reaching the basket would push a joint to its limit")
+    q_b = result.q.copy()
+    q_b[4] = roll_a                                  # the carry roll stays until the basket
+    q_c = q_b.copy()
+    q_c[4] = roll_c
+    left = np.asarray(q_now["left"], float)
+    legs = []
+    for qs, qe in ((q0, q_a), (q_a, q_b), (q_b, q_c)):
+        worst = float(np.max(np.abs(qe - qs)))
+        legs.append(({"left": left, "right": qs}, {"left": left, "right": qe},
+                     max(cfg.min_leg_s, worst / (cap_rad_s * cfg.speed_fraction))))
+    problem = _check_path(kin, legs, cfg)
+    if problem:
+        return Plan(False, f"path not clear: {problem}")
+    return Plan(True, "", legs, {arm: world}, {arm: tilt_off}, sum(t for _, _, t in legs))
+
+
 class ApproachController:
     """Holds the latest tomato report and runs one approach at a time."""
 
@@ -318,15 +379,24 @@ class ApproachController:
             self.last_trigger = now
         return asyncio.get_running_loop().create_task(self.run(dry_run))
 
+    def trigger_dropoff(self, dry_run: bool = False) -> asyncio.Task | None:
+        """Start the basket drop-off (button edge); same rules as trigger()."""
+        now = time.monotonic()
+        if self.busy or (not dry_run and (now - self.last_trigger < 2.0 or not self.enabled)):
+            return None
+        if not dry_run:
+            self.last_trigger = now
+        return asyncio.get_running_loop().create_task(self.run(dry_run, dropoff=True))
+
     # ---- the move ---------------------------------------------------------------
     def _arm(self, name):
         state = self.states.get(name)
         return None if state is None else state.m3
 
-    async def run(self, dry_run: bool = False) -> dict:
+    async def run(self, dry_run: bool = False, dropoff: bool = False) -> dict:
         self.busy = True
         try:
-            result = await self._run(dry_run)
+            result = await (self._run_dropoff(dry_run) if dropoff else self._run(dry_run))
         finally:
             self.busy = False
         print(f"[approach] {result['message']}")
@@ -393,3 +463,43 @@ class ApproachController:
                     break
                 await asyncio.sleep(0.05)
         return {"ok": True, "message": "arrived; the arms are yours (squeeze a trigger to take over)"}
+
+    async def _run_dropoff(self, dry_run: bool) -> dict:
+        def fail(message):
+            return {"ok": False, "message": message}
+
+        arms = {a: self._arm(a) for a in ARMS}
+        if any(m is None or m.teleop is None for m in arms.values()):
+            return fail("both M3 arms must be connected")
+        q_now = {}
+        for a, m in arms.items():
+            with m.teleop._lock:
+                if m.teleop._engaged or m.teleop._ramp is not None:
+                    return fail(f"the {a} arm is being driven (clutch held, or homing)")
+                q_now[a] = m.teleop.q.copy()
+        cap = arms["right"].teleop.cfg.joint_speed_cap_rad_s
+        loop = asyncio.get_running_loop()
+        plan = await loop.run_in_executor(None, plan_dropoff, self.kin, q_now, self.cfg, cap)
+        if not plan.ok:
+            return fail(f"drop-off not moving: {plan.reason}")
+        w = plan.end_tool_mm["right"]
+        summary = (f"right arm: roll {self.cfg.carry_roll_deg:+.0f} deg, carry to the basket "
+                   f"({w[0]:.0f}, {w[1]:.0f}, {w[2]:.0f} mm in the table frame; cup attitude off by "
+                   f"{plan.tilt_deg['right']:.0f} deg), roll {self.cfg.dump_roll_deg:+.0f} deg to tip; {plan.total_s:.1f} s")
+        if dry_run:
+            return {"ok": True, "dry_run": True, "message": "DRY RUN, nothing moved: " + summary}
+        print(f"[dropoff] MOVING: {summary}")
+        m = arms["right"]
+        for q_start, q_end, seconds in plan.legs:
+            started = time.monotonic()
+            while True:
+                s = smoothstep((time.monotonic() - started) / seconds)
+                q = q_start["right"] + s * (q_end["right"] - q_start["right"])
+                # no gripper angle: the cup keeps whatever angle it has (the tomato is in it)
+                refused = m.set_joint_goal_deg(np.degrees(m.teleop.kin.to_firmware(q)), None)
+                if refused:
+                    return fail(f"drop-off stopped: right arm: {refused}")
+                if s >= 1.0:
+                    break
+                await asyncio.sleep(0.05)
+        return {"ok": True, "message": "tomato dropped; the arm is yours (right A sends it home and opens the cup)"}
