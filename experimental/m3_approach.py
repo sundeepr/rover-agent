@@ -64,7 +64,7 @@ class ApproachConfig:
     basket_side_mm: float = 0.0        # ... plus this far to the left of the right base (table y)
     basket_z_mm: float = 80.0          # top of the basket's rim above the table
     basket_clearance_mm: float = 100.0 # the cup's tool point stops this far above the rim
-    carry_tilt_deg: float | None = 60.0  # wrist tilt held at this angle (absolute) over the basket; None = hold the cup attitude
+    carry_tilt_deg: float | None = -60.0  # wrist tilt held at this angle (absolute) over the basket; None = hold the cup attitude
     carry_roll_deg: float = 90.0       # wrist roll turned this much (from where it is) before the carry
     dump_roll_deg: float = -120.0      # then turned this much more over the basket to tip the cup
     max_target_age_s: float = 2.0   # detector report must be this fresh
