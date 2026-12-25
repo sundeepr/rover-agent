@@ -25,7 +25,9 @@ from __future__ import annotations
 
 import asyncio
 import math
+import multiprocessing
 import time
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 
 import mujoco
@@ -178,6 +180,17 @@ def hover_solutions(kin: M3Kinematics, tomato_mm, cfg: ApproachConfig):
     return out, ""
 
 
+_worker_kin = None
+
+
+def _hover_in_worker(tomato_mm, cfg):
+    """Runs in a separate process, so the solver does not fight the arm control threads for the GIL."""
+    global _worker_kin
+    if _worker_kin is None:
+        _worker_kin = M3Kinematics()
+    return hover_solutions(_worker_kin, tomato_mm, cfg)
+
+
 def plan_approach(kin: M3Kinematics, q_now: dict, tomato_mm, cfg: ApproachConfig,
                   cap_rad_s: float = 30.0 * DEG, hover=None) -> Plan:
     """q_now: arm -> 5 joint angles (sim convention, rad). tomato_mm: x, y in the table frame."""
@@ -216,6 +229,7 @@ class ApproachController:
         self.last_trigger = 0.0
         self._hover_cache = None           # (key, solutions-or-None, reason)
         self._warming = False
+        self._pool = None
 
     # ---- inputs ---------------------------------------------------------------
     def set_target(self, x_mm: float, y_mm: float) -> None:
@@ -225,16 +239,24 @@ class ApproachController:
         self.target = (float(x_mm), float(y_mm), now)
         self._warm_up()
 
-    @staticmethod
-    def _key(x, y):
-        return (round(float(x) / 4.0), round(float(y) / 4.0))
+    def _cached_hover(self, x, y):
+        """(found, solutions) if a pre-plan within 6 mm of (x, y) exists."""
+        c = self._hover_cache
+        if c is not None and math.hypot(c[0][0] - x, c[0][1] - y) <= 6.0:
+            return True, c[1], c[2]
+        return False, None, ""
+
+    def _planner_pool(self):
+        if self._pool is None:
+            self._pool = ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn"))
+        return self._pool
 
     def _warm_up(self) -> None:
         """Solve the hover poses in the background while the operator waits, so the button is instant."""
         if self.busy or self._warming or self.target is None:
             return
         x, y = self.target[:2]
-        if self._hover_cache is not None and self._hover_cache[0] == self._key(x, y):
+        if self._cached_hover(x, y)[0]:
             return
         try:
             loop = asyncio.get_running_loop()
@@ -242,17 +264,21 @@ class ApproachController:
             return
         self._warming = True
 
-        def work():
+        async def work():
             try:
                 t0 = time.monotonic()
-                sol, why = hover_solutions(M3Kinematics(), (x, y), self.cfg)
-                self._hover_cache = (self._key(x, y), sol, why)
+                sol, why = await loop.run_in_executor(self._planner_pool(), _hover_in_worker, (x, y), self.cfg)
+                self._hover_cache = ((x, y), sol, why)
                 print(f"[approach] pre-planned ({x:.0f}, {y:.0f}) mm in {time.monotonic() - t0:.1f} s"
                       + ("" if sol else f": {why}"))
+            except Exception as exc:  # the process pool can fail; planning at the press still works
+                print(f"[approach] pre-planning failed: {exc!r}")
+                self._pool = None
+                self._hover_cache = ((x, y), None, f"pre-plan error {exc!r}")
             finally:
                 self._warming = False
 
-        loop.run_in_executor(None, work)
+        loop.create_task(work())
 
     def trigger(self, dry_run: bool = False) -> asyncio.Task | None:
         """Start an approach (button edge). Ignored while one is running or just started, and a
@@ -302,11 +328,20 @@ class ApproachController:
 
         cap = arms["left"].teleop.cfg.joint_speed_cap_rad_s
         loop = asyncio.get_running_loop()
-        cached = self._hover_cache
-        hover = cached[1] if cached is not None and cached[0] == self._key(*tomato) else None
+        found, hover, why = self._cached_hover(*tomato)
         t0 = time.monotonic()
+        if found and hover is None and not why.startswith("pre-plan error"):
+            return fail(f"not moving: {why}")
+        if hover is None:
+            try:
+                hover, why = await loop.run_in_executor(self._planner_pool(), _hover_in_worker, tomato, self.cfg)
+            except Exception as exc:
+                self._pool = None
+                hover, why = await loop.run_in_executor(None, hover_solutions, self.kin, tomato, self.cfg)
+            if hover is None:
+                return fail(f"not moving: {why}")
         plan = await loop.run_in_executor(None, lambda: plan_approach(self.kin, q_now, tomato, self.cfg, cap, hover))
-        print(f"[approach] planned in {time.monotonic() - t0:.2f} s" + (" (pre-planned hover)" if hover else ""))
+        print(f"[approach] planned in {time.monotonic() - t0:.2f} s" + (" (pre-planned hover)" if found else ""))
         if not plan.ok:
             return fail(f"not moving: {plan.reason}")
         summary = (f"tomato at ({tomato[0]:.0f}, {tomato[1]:.0f}) mm; grippers to "
